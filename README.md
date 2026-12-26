@@ -6,6 +6,7 @@ OS hobi 64-bit sederhana dengan UI grafis (framebuffer) yang bisa dijalankan di 
 - Boot 64-bit lewat **Limine** (BIOS & UEFI)
 - Mode grafis **framebuffer** resolusi tinggi (bukan VGA teks/pixel chunk)
 - UI berwarna double-buffered: gradient background, taskbar, start menu, ikon desktop, kursor mouse
+- **Phone mode (default)**: shell HP ala PixelOS — frame HP, status bar (jam RTC, sinyal, Wi-Fi, baterai), home screen + widget jam/search, app drawer, recents, nav bar (back/home/recent), lock screen HP. Balik ke desktop dari Settings → Phone mode.
 - Window bisa digeser, di-close, di-minimize, di-maximize (animasi buka/slide halus)
 - Aplikasi: Welcome, Settings (tema wallpaper, dark mode, animasi, ikon, ganti password, lock), Notes (Simpan ke Files), Calculator, About, Files (explorer virtual), Terminal/CMD (`help`, `ls`, `open`, `wallpaper`, `lock`, dll)
 - Lock screen dengan jam besar + password (default `1234`, bisa diganti di Settings)
