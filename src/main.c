@@ -270,6 +270,18 @@ enum { PV_HOME=0,PV_APP,PV_DRAWER,PV_RECENTS };
 static int phone_view=PV_HOME;
 static int phone_app=-1;
 static int bat_pct=87;
+/* phone open/close transition (icon <-> full screen) */
+enum { PTR_NONE=0,PTR_OPEN,PTR_CLOSE };
+static int phone_trans=PTR_NONE;
+static int phone_anim_p=14; /* 0 = icon, 14 = full screen */
+static int anim_target_view=PV_HOME;
+static int anim_under_view=PV_HOME;
+static int anim_open_from_view=PV_HOME;
+static int anim_from_x=0,anim_from_y=0,anim_from_w=0,anim_from_h=0;
+static bool anim_from_valid=false;
+static int last_click_x=0,last_click_y=0,last_click_w=0,last_click_h=0;
+static void start_phone_open(int app,bool src_valid,int sx,int sy,int sw,int sh);
+static void start_phone_close(int target_view);
 typedef struct {uint32_t top,bottom,blob1,blob2; const char*name;} Theme;
 static const Theme themes[4]={
     {0xFF081A3A,0xFF0E5A7A,0xFF00A8FF,0xFF7C4DFF,"Ocean"},
@@ -616,7 +628,7 @@ static void cmd_exec(const char*cmd){
         else if(str_eq(appname,"files")||str_eq(appname,"explorer"))app=APP_FILES;
         else if(str_eq(appname,"terminal")||str_eq(appname,"cmd"))app=APP_TERMINAL;
         if(app>=0){
-            if(phone_mode){phone_app=app;phone_view=PV_APP;}
+            if(phone_mode)start_phone_open(app,false,0,0,0,0);
             else open_app(app);
             term_new_line("Membuka aplikasi...");
         }
@@ -1012,6 +1024,59 @@ static void ptext_n(int x,int y,const char*s,int maxchars,uint32_t c){
     for(int i=0;i<maxchars&&s[i];i++){char ch[2]={s[i],0};ptext2(x+i*8*phone_ts,y,ch,c);}
 }
 static int isqrt_int(int v){int r=0;while((r+1)*(r+1)<=v)r++;return r;}
+static int phone_ease(void){
+    int pn=phone_anim_p*100/14;
+    int e=pn*pn*(300-2*pn)/10000;
+    if(e<0)e=0; if(e>100)e=100;
+    return e;
+}
+static int phone_lerp(int a,int b,int e){return a+(b-a)*e/100;}
+static void phone_fallback_rect(int*rx,int*ry,int*rw,int*rh){
+    int sx,sy,sw,sh; phone_screen_rect(&sx,&sy,&sw,&sh);
+    int aw=70*phone_ts+20, ah=70*phone_ts+20;
+    *rx=sx+(sw-aw)/2; *ry=sy+sh-ah-40*phone_ts; *rw=aw; *rh=ah;
+}
+static void start_phone_open(int app,bool src_valid,int sx,int sy,int sw,int sh){
+    if(phone_trans!=PTR_NONE)return;
+    anim_under_view=phone_view;
+    anim_open_from_view=phone_view;
+    phone_app=app; phone_view=PV_APP;
+    int scrx,scry,scrw,scrh; phone_screen_rect(&scrx,&scry,&scrw,&scrh);
+    if(anim_on){
+        if(src_valid){
+            int x1=sx<scrx?scrx:sx, y1=sy<scry?scry:sy;
+            int x2=sx+sw>scrx+scrw?scrx+scrw:sx+sw;
+            int y2=sy+sh>scry+scrh?scry+scrh:sy+sh;
+            if(x2-x1>=16&&y2-y1>=16){
+                anim_from_x=x1;anim_from_y=y1;anim_from_w=x2-x1;anim_from_h=y2-y1;
+            }else{
+                phone_fallback_rect(&anim_from_x,&anim_from_y,&anim_from_w,&anim_from_h);
+            }
+        }else{
+            phone_fallback_rect(&anim_from_x,&anim_from_y,&anim_from_w,&anim_from_h);
+        }
+        anim_from_valid=true;
+        phone_anim_p=0; phone_trans=PTR_OPEN;
+    }else{
+        anim_from_valid=false; phone_anim_p=14; phone_trans=PTR_NONE;
+    }
+    ui_dirty=true;
+}
+static void start_phone_close(int target_view){
+    if(phone_view!=PV_APP){phone_view=target_view;return;}
+    if(phone_trans!=PTR_NONE)return;
+    anim_target_view=target_view;
+    anim_under_view=(anim_open_from_view==PV_DRAWER)?PV_DRAWER:PV_HOME;
+    if(anim_on){
+        if(!anim_from_valid)phone_fallback_rect(&anim_from_x,&anim_from_y,&anim_from_w,&anim_from_h);
+        anim_from_valid=true;
+        phone_trans=PTR_CLOSE;
+        if(phone_anim_p>14)phone_anim_p=14;
+    }else{
+        phone_view=target_view; phone_trans=PTR_NONE;
+    }
+    ui_dirty=true;
+}
 static void phone_icon(int x,int y,int sz,int app,const char*label,int label_h){
     fill_rrect(x,y,sz,sz,sz*28/100,app_defs[app].color);
     int gs=(sz>=105)?3:2;
@@ -1379,7 +1444,31 @@ static void draw_phone_shell(void){
     }else if(phone_view==PV_RECENTS){
         draw_phone_recents(sx,sy,sw,sh);
     }else if(phone_view==PV_APP&&phone_app>=0){
-        draw_phone_app(sx,sy,sw,sh);
+        if(phone_trans!=PTR_NONE&&anim_on&&anim_from_valid){
+            /* icon under the expanding/shrinking app card */
+            if(anim_under_view==PV_DRAWER)draw_phone_drawer(sx,sy,sw,sh);
+            else if(anim_under_view==PV_RECENTS)draw_phone_recents(sx,sy,sw,sh);
+            else draw_phone_home(sx,sy,sw,sh);
+            int e=phone_ease();
+            int ax=phone_lerp(anim_from_x,sx,e);
+            int ay=phone_lerp(anim_from_y,sy,e);
+            int aw=phone_lerp(anim_from_w,sw,e);
+            int ah=phone_lerp(anim_from_h,sh,e);
+            if(aw<8)aw=8; if(ah<8)ah=8;
+            /* block clicks with an invisible card on top during transition */
+            add_click(ax,ay,aw,ah,A_PHONE_HOME,0,-1,L_TASKBAR);
+            clip_x0=ax; clip_y0=ay; clip_x1=ax+aw; clip_y1=ay+ah;
+            int r_from=anim_from_w*28/100;
+            if(r_from>ah/2)r_from=ah/2;
+            int rad=phone_lerp(r_from,18*pt+10,e);
+            fill_rrect(ax,ay,aw,ah,rad,c_win_bg());
+            int offy=(100-e)*30/100;
+            int offx=(100-e)*16/100;
+            draw_phone_app(sx+offx,sy+offy,sw,sh);
+            clip_x0=sx; clip_y0=sy; clip_x1=sx+sw; clip_y1=sy+sh;
+        }else{
+            draw_phone_app(sx,sy,sw,sh);
+        }
     }
     draw_phone_status(sx,sy,sw);
     if(!locked)draw_phone_nav(sx,sy,sw,sh);
@@ -1482,6 +1571,7 @@ static void handle_click(int x,int y){
         if(!hit_click(c,x,y))continue;
         if(c->win>=0&&top>=0&&c->win!=top)continue;
         if(c->layer==L_DESKTOP&&top>=0)continue;
+        last_click_x=c->x; last_click_y=c->y; last_click_w=c->w; last_click_h=c->h;
         switch(c->action){
             case A_OPEN:open_app(c->param); start_open=false; break;
             case A_START:start_open=!start_open; break;
@@ -1514,18 +1604,37 @@ static void handle_click(int x,int y){
                     while(e->content[i]&&i<(int)sizeof(notes_buf)-1){notes_buf[i]=e->content[i];i++;}
                     notes_buf[i]=0; notes_len=i;
                     str_copy(notes_path,e->path);
-                    if(phone_mode){phone_app=APP_NOTES;phone_view=PV_APP;}
+                    if(phone_mode)start_phone_open(APP_NOTES,true,last_click_x,last_click_y,last_click_w,last_click_h);
                     else open_app(APP_NOTES);
                 }
                 break;
             }
             case A_NOTES_SAVE:if(c->win>=0)focus_win(c->win); notes_save(); break;
-            case A_PHONE_OPEN:phone_app=c->param; phone_view=PV_APP; start_open=false; break;
-            case A_PHONE_BACK:if(phone_view!=PV_HOME)phone_view=PV_HOME; break;
-            case A_PHONE_HOME:phone_view=PV_HOME; break;
-            case A_PHONE_DRAWER:phone_view=PV_DRAWER; break;
-            case A_PHONE_RECENTS:phone_view=PV_RECENTS; break;
-            case A_PHONE_SEARCH:phone_app=APP_TERMINAL; phone_view=PV_APP; break;
+            case A_PHONE_OPEN:
+                if(phone_trans==PTR_NONE)start_phone_open(c->param,true,last_click_x,last_click_y,last_click_w,last_click_h);
+                start_open=false; break;
+            case A_PHONE_BACK:
+                if(phone_trans==PTR_NONE){
+                    if(phone_view==PV_APP)start_phone_close(PV_HOME);
+                    else phone_view=PV_HOME;
+                }
+                break;
+            case A_PHONE_HOME:
+                if(phone_trans==PTR_NONE){
+                    if(phone_view==PV_APP)start_phone_close(PV_HOME);
+                    else phone_view=PV_HOME;
+                }
+                break;
+            case A_PHONE_DRAWER:if(phone_trans==PTR_NONE)phone_view=PV_DRAWER; break;
+            case A_PHONE_RECENTS:
+                if(phone_trans==PTR_NONE){
+                    if(phone_view==PV_APP)start_phone_close(PV_RECENTS);
+                    else phone_view=PV_RECENTS;
+                }
+                break;
+            case A_PHONE_SEARCH:
+                if(phone_trans==PTR_NONE)start_phone_open(APP_TERMINAL,true,last_click_x,last_click_y,last_click_w,last_click_h);
+                break;
             default:break;
         }
         ui_dirty=true; return;
@@ -1593,6 +1702,19 @@ static void process_key(char ch){
 }
 static bool animate_step(void){
     bool need=false;
+    if(phone_mode&&phone_trans!=PTR_NONE){
+        need=true;
+        if(phone_trans==PTR_OPEN){
+            if(phone_anim_p<14)phone_anim_p++;
+            if(phone_anim_p>=14)phone_trans=PTR_NONE;
+        }else{
+            if(phone_anim_p>0)phone_anim_p--;
+            if(phone_anim_p<=0){
+                phone_trans=PTR_NONE;
+                phone_view=anim_target_view;
+            }
+        }
+    }
     for(int i=0;i<8;i++){
         Win*w=&wins[i]; if(!w->open)continue;
         if(anim_on&&w->anim<14){w->anim++;need=true;}
