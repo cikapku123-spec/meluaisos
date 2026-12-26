@@ -56,6 +56,8 @@ static int ts=1; /* text scale */
 static volatile uint32_t timer_ticks=0; /* 100 Hz PIT */
 static bool ui_dirty=true;
 
+static bool clip_on=false;
+static int clip_x0=0, clip_y0=0, clip_x1=0, clip_y1=0;
 static int mouse_x=100, mouse_y=100;
 static volatile bool mouse_moved=false, mouse_clicked=false, mouse_released=false, mouse_left_down=false;
 
@@ -90,6 +92,7 @@ static int pad_ui(void){return 8*ts+6;}
 /* drawing primitives (write to scr) */
 static inline void put_pixel(int x,int y,uint32_t c){
     if(x<0||y<0||(uint64_t)x>=fb_width||(uint64_t)y>=fb_height) return;
+    if(clip_on&&(x<clip_x0||y<clip_y0||x>=clip_x1||y>=clip_y1)) return;
     scr[(uint64_t)y*scr_pitch+(uint64_t)x]=c;
 }
 static inline uint32_t get_pixel(int x,int y){
@@ -106,12 +109,14 @@ static void fill_rect(int x,int y,int w,int h,uint32_t c){
     int x0=x<0?0:x, y0=y<0?0:y;
     int x1=(x+w>(int)fb_width)?(int)fb_width:x+w;
     int y1=(y+h>(int)fb_height)?(int)fb_height:y+h;
+    if(clip_on){if(x0<clip_x0)x0=clip_x0; if(y0<clip_y0)y0=clip_y0; if(x1>clip_x1)x1=clip_x1; if(y1>clip_y1)y1=clip_y1;}
     for(int yy=y0;yy<y1;yy++){uint32_t*r=&scr[(uint64_t)yy*scr_pitch]; for(int xx=x0;xx<x1;xx++)r[xx]=c;}
 }
 static void fill_rect_alpha(int x,int y,int w,int h,uint32_t c,uint8_t a){
     int x0=x<0?0:x, y0=y<0?0:y;
     int x1=(x+w>(int)fb_width)?(int)fb_width:x+w;
     int y1=(y+h>(int)fb_height)?(int)fb_height:y+h;
+    if(clip_on){if(x0<clip_x0)x0=clip_x0; if(y0<clip_y0)y0=clip_y0; if(x1>clip_x1)x1=clip_x1; if(y1>clip_y1)y1=clip_y1;}
     for(int yy=y0;yy<y1;yy++){uint32_t*r=&scr[(uint64_t)yy*scr_pitch]; for(int xx=x0;xx<x1;xx++)r[xx]=blend_px(r[xx],c,a);}
 }
 static void fill_circle(int cx,int cy,int r,uint32_t c){
@@ -123,7 +128,7 @@ static void fill_circle_alpha(int cx,int cy,int r,uint32_t c,uint8_t maxa){
     for(int y=cy-r;y<=cy+r;y++)for(int x=cx-r;x<=cx+r;x++){
         int dx=x-cx,dy=y-cy,d2=dx*dx+dy*dy; if(d2>r*r)continue;
         uint8_t a=(uint8_t)(maxa-(d2*maxa)/(r*r));
-        if(x>=0&&y>=0&&(uint64_t)x<fb_width&&(uint64_t)y<fb_height)
+        if(x>=0&&y>=0&&(uint64_t)x<fb_width&&(uint64_t)y<fb_height&&(!clip_on||(x>=clip_x0&&y>=clip_y0&&x<clip_x1&&y<clip_y1)))
             scr[(uint64_t)y*scr_pitch+(uint64_t)x]=blend_px(get_pixel(x,y),c,a);
     }
 }
@@ -179,6 +184,7 @@ static void draw_char_aa(int x,int y,char ch,uint32_t fg){
             if(cov<=0)continue;
             int px=x+ox,py=y+oy;
             if(px<0||py<0||(uint64_t)px>=fb_width||(uint64_t)py>=fb_height)continue;
+            if(clip_on&&(px<clip_x0||py<clip_y0||px>=clip_x1||py>=clip_y1))continue;
             if(cov>=255)put_pixel(px,py,fg);
             else{uint32_t*r=&scr[(uint64_t)py*scr_pitch]; r[px]=blend_px(r[px],fg,(uint8_t)cov);}
         }
@@ -321,7 +327,7 @@ static void default_size(int app,int*ow,int*oh){
     int w=500,h=320;
     switch(app){
         case APP_WELCOME:w=560;h=350;break;
-        case APP_SETTINGS:w=500;h=340;break;
+        case APP_SETTINGS:w=500;h=400;break;
         case APP_NOTES:w=500;h=330;break;
         case APP_CALC:w=270;h=320;break;
         case APP_ABOUT:w=430;h=310;break;
@@ -648,7 +654,7 @@ static void content_settings(Win*w,int ix,int iy,int iw,int ih){
     }else{
         text(ix,fy,"Klik tombol untuk mengubah.",c_muted());
     }
-    text(ix,fy+text_h()*2+24*ts,res,c_muted());
+    text(ix,fy+text_h()+(pw_edit?text_h()+18*ts:10*ts),res,c_muted());
     (void)w;
 }
 static void content_notes(Win*w,int ix,int iy,int iw,int ih){
@@ -809,6 +815,7 @@ static void draw_window(Win*w,int slot){
     int ix=dx+pd, iy=dy+th+pd, iw=dw-2*pd, ih=dh-th-2*pd;
     if(iw<40||ih<40)return;
     /* temporarily mark buttons: content funcs use win=-1 for some; patch after by remembering range */
+    clip_on=true; clip_x0=dx+1; clip_y0=dy+th; clip_x1=dx+dw-1; clip_y1=dy+dh-1;
     int saved_clicks=click_count;
     switch(w->app){
         case APP_WELCOME:content_welcome(w,ix,iy,iw,ih);break;
@@ -821,6 +828,7 @@ static void draw_window(Win*w,int slot){
         default:break;
     }
     for(int i=saved_clicks;i<click_count;i++)if(clicks[i].win==-1)clicks[i].win=slot;
+    clip_on=false;
     /* window buttons */
     int br=8*ts+2;
     int cyb=dy+th/2;
