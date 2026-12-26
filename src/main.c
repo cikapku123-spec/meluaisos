@@ -32,7 +32,7 @@ LIMINE_REQUESTS_END_MARKER;
 /* libc bits */
 void *memcpy(void *d, const void *s, size_t n){uint8_t*a=d;const uint8_t*b=s;for(size_t i=0;i<n;i++)a[i]=b[i];return d;}
 void *memset(void *s,int c,size_t n){uint8_t*p=s;for(size_t i=0;i<n;i++)p[i]=(uint8_t)c;return s;}
-void *memmove(void *d,const void *s,size_t n){uint8_t*a=d;const uint8_t*b=s;if(a<b)for(size_t i=0;i<n;i++)a[i]=b[i];else if(a>b)for(size_t i=n;i>0;i--)a[i-1]=s[i-1];return d;}
+void *memmove(void *d,const void *s,size_t n){uint8_t*a=d;const uint8_t*b=s;if(a<b)for(size_t i=0;i<n;i++)a[i]=b[i];else if(a>b)for(size_t i=n;i>0;i--)a[i-1]=b[i-1];return d;}
 int memcmp(const void*a,const void*b,size_t n){const uint8_t*x=a,*y=b;for(size_t i=0;i<n;i++)if(x[i]!=y[i])return x[i]-y[i];return 0;}
 size_t strlen(const char*s){size_t n=0;while(s[n])n++;return n;}
 static int str_eq(const char*a,const char*b){while(*a&&*a==*b){a++;b++;}return *a==*b;}
