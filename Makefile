@@ -61,10 +61,10 @@ $(ISO): $(KERNEL)
 	@echo "Built $(ISO)"
 
 run: $(ISO)
-	qemu-system-x86_64 -M q35 -m 256M -cdrom $(ISO) -serial stdio
+	qemu-system-x86_64 -M q35 -m 512M -cdrom $(ISO) -serial stdio
 
 run-uefi: $(ISO)
-	qemu-system-x86_64 -M q35 -m 256M -bios /usr/share/OVMF/OVMF_CODE.fd -cdrom $(ISO) -serial stdio
+	qemu-system-x86_64 -M q35 -m 512M -bios /usr/share/OVMF/OVMF_CODE.fd -cdrom $(ISO) -serial stdio
 
 clean:
 	rm -f $(OBJS) $(C_SRCS:.c=.d) $(KERNEL) $(ISO)
