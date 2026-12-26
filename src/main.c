@@ -1005,7 +1005,7 @@ static void draw_cursor(int x,int y){
 static int phone_ts=1;
 static void phone_rect(int*px,int*py,int*pw,int*ph){
     if(fb_height>fb_width){int m=8;*px=m;*py=m;*pw=(int)fb_width-2*m;*ph=(int)fb_height-2*m;}
-    else{int h=(int)fb_height-24; if(h<200)h=(int)fb_height; int w=h*9/19; *py=((int)fb_height-h)/2; *px=((int)fb_width-w)/2; *pw=w; *ph=h;}
+    else{int m=10; *px=m; *py=m; *pw=(int)fb_width-2*m; *ph=(int)fb_height-2*m;}
 }
 static void phone_screen_rect(int*px,int*py,int*pw,int*ph){
     int bx,by,bw,bh; phone_rect(&bx,&by,&bw,&bh);
@@ -1078,14 +1078,19 @@ static void start_phone_close(int target_view){
     ui_dirty=true;
 }
 static void phone_icon(int x,int y,int sz,int app,const char*label,int label_h){
+    (void)label_h;
     fill_rrect(x,y,sz,sz,sz*28/100,app_defs[app].color);
-    int gs=(sz>=105)?3:2;
+    int gs=sz/24; if(gs<2)gs=2; if(gs>6)gs=6;
     draw_char_px(x+(sz-8*gs)/2,y+(sz-16*gs)/2,app_defs[app].glyph,0xFFFFFFFF,gs);
+    int lh=0;
     if(label){
-        int lw=(int)strlen(label)*8;
-        draw_string_px(x+(sz-lw)/2,y+sz+4,label,dark_mode?0xFFEAF0FF:0xFFFFFFFF,1);
+        int ls=phone_ts;
+        if((int)strlen(label)*8*ls>sz+16)ls=1;
+        int lw=(int)strlen(label)*8*ls;
+        draw_string_px(x+(sz-lw)/2,y+sz+5,label,dark_mode?0xFFEAF0FF:0xFFFFFFFF,ls);
+        lh=16*ls+8;
     }
-    add_click(x,y,sz,sz+label_h,A_PHONE_OPEN,app,-1,L_WINDOW);
+    add_click(x,y,sz,sz+lh,A_PHONE_OPEN,app,-1,L_WINDOW);
 }
 static void draw_phone_status(int sx,int sy,int sw){
     int sbh=phone_status_h();
@@ -1354,6 +1359,26 @@ static void draw_phone_app(int sx,int sy,int sw,int sh){
     fill_rect(sx,top+abh,sw,1,c_border());
     int ix=sx+12*pt, iy=top+abh+12*pt, iw=sw-24*pt, ih=bottom-iy-12*pt;
     if(iw<40||ih<40)return;
+    if(fb_width>fb_height){
+        /* landscape: reuse the wide desktop contents, filling the screen */
+        int cix=ix, ciw=iw;
+        if(phone_app==APP_CALC){
+            ciw=300*pt+60; if(ciw>iw)ciw=iw;
+            cix=sx+(sw-ciw)/2;
+        }
+        switch(phone_app){
+            case APP_WELCOME:content_welcome(&wins[0],cix,iy,ciw,ih);break;
+            case APP_SETTINGS:content_settings(&wins[0],cix,iy,ciw,ih);break;
+            case APP_NOTES:content_notes(&wins[0],cix,iy,ciw,ih);break;
+            case APP_CALC:content_calc(&wins[0],cix,iy,ciw,ih);break;
+            case APP_ABOUT:content_about(&wins[0],cix,iy,ciw,ih);break;
+            case APP_FILES:content_files(&wins[0],cix,iy,ciw,ih);break;
+            case APP_TERMINAL:content_terminal(&wins[0],cix,iy,ciw,ih);break;
+            default:break;
+        }
+        /* re-register clicks from the wide contents to the phone layer */
+        return;
+    }
     switch(phone_app){
         case APP_WELCOME:content_phone_welcome(ix,iy,iw,ih);break;
         case APP_SETTINGS:content_phone_settings(ix,iy,iw,ih);break;
@@ -1394,6 +1419,85 @@ static void draw_phone_lock_screen(int sx,int sy,int sw,int sh){
     if(lock_failed)ptext_center(sx,by+bh+12*pt,sw,"Password salah, coba lagi",0xFFFF8A8A);
     ptext_center(sx,by+bh+12*pt+22*pt,sw,"Enter untuk membuka - default: 1234",0xFFB9CCE8);
 }
+static void draw_lock(void);
+static void draw_phone_home_land(int sx,int sy,int sw,int sh){
+    int sbh=phone_status_h(), nh=phone_nav_h();
+    int y0=sy+sbh, y1=sy+sh-nh;
+    int pt=phone_ts;
+    int mx=28*pt, gap=20*pt+8;
+    int ww=(sw-2*mx-gap)/2;
+    char hm[6]; fmt_hm(hm);
+    int big=sw/220; if(big<4)big=4; if(big>10)big=10;
+    int wh=18*pt+16*big+16*pt+10*pt+14*pt;
+    int wy=y0+22*pt;
+    int wx=sx+mx;
+    fill_rrect(wx,wy,ww,wh,16*pt,dark_mode?0xFF1B2536:0xFFEAF2FF);
+    draw_string_px(wx+22*pt,wy+16*pt,hm,dark_mode?0xFFFFFFFF:0xFF162033,big);
+    char date[48]; fmt_date(date);
+    ptext2(wx+22*pt,wy+16*pt+16*big+8*pt,date,c_muted());
+    fill_circle(wx+ww-30*pt-10,wy+24*pt+6,12*pt+4,0xFFFFB020);
+    ptext2(wx+ww-68*pt,wy+38*pt+12,"27C",dark_mode?0xFFFFFFFF:0xFF162033);
+    int pillh=30*pt+16;
+    phone_search_pill(wx+ww+gap,wy+(wh-pillh)/2,ww,pillh);
+    /* dock geometry (reserve space first) */
+    int dsz=40*pt+14, dockh=dsz+24*pt;
+    int docky=y1-dockh-14*pt;
+    /* app grid: one row of six, big icons */
+    static const int grid_apps[6]={APP_FILES,APP_TERMINAL,APP_NOTES,APP_CALC,APP_SETTINGS,APP_ABOUT};
+    static const char*grid_labels[6]={"Files","Terminal","Notes","Calc","Settings","About"};
+    int gy=wy+wh+30*pt;
+    int gapg=16*pt+8;
+    int sz=(sw-2*mx-5*gapg)/6;
+    int maxsz=84*pt+24;
+    if(sz>maxsz)sz=maxsz;
+    int minsz=54*pt+16; if(sz<minsz)sz=minsz;
+    int totalw=6*sz+5*gapg;
+    int gx=sx+(sw-totalw)/2;
+    for(int i=0;i<6;i++)
+        phone_icon(gx+i*(sz+gapg),gy,sz,grid_apps[i],grid_labels[i],0);
+    /* page dots + drawer button */
+    int dy2=gy+sz+22*pt+18*pt;
+    int dcx=sx+sw/2;
+    fill_circle(dcx-14*pt,dy2,3*pt+1,0xFFFFFFFF);
+    for(int yy=-3*pt-1;yy<=3*pt+1;yy++)for(int xx=-3*pt-1;xx<=3*pt+1;xx++){
+        int d2=xx*xx+yy*yy; int rr=3*pt+1;
+        if(d2>(rr-2)*(rr-2)&&d2<=rr*rr)put_pixel(dcx+14*pt+xx,dy2+yy,0xFFFFFFFF);
+    }
+    int dw2=120*pt+60, dh2=24*pt+12;
+    int dwy2=dy2+16*pt;
+    if(dwy2+dh2<docky-10*pt){
+        fill_rrect(dcx-dw2/2,dwy2,dw2,dh2,dh2/2,dark_mode?0xFF25304A:0xFFFFFFFF);
+        for(int r2=0;r2<3;r2++)for(int c2=0;c2<3;c2++)
+            fill_circle(dcx-dw2/2+16*pt+c2*(5*pt+2),dwy2+9*pt+r2*(5*pt+2),2*pt+1,c_muted());
+        ptext2(dcx-dw2/2+34*pt,dwy2+(dh2-16*pt)/2,"Semua aplikasi",dark_mode?0xFFFFFFFF:0xFF162033);
+        add_click(dcx-dw2/2,dwy2,dw2,dh2,A_PHONE_DRAWER,0,-1,L_WINDOW);
+    }
+    /* dock */
+    fill_rrect(sx+mx,docky,sw-2*mx,dockh,20*pt,dark_mode?0xFF1B2536:0xFFEAF2FF);
+    static const int dock_apps[4]={APP_FILES,APP_TERMINAL,APP_NOTES,APP_SETTINGS};
+    int totald=4*dsz+3*(16*pt+6);
+    int dx0=sx+(sw-totald)/2;
+    for(int i=0;i<4;i++)phone_icon(dx0+i*(dsz+16*pt+6),docky+(dockh-dsz)/2,dsz,dock_apps[i],NULL,0);
+}
+static void draw_phone_drawer_land(int sx,int sy,int sw,int sh){
+    int sbh=phone_status_h(), nh=phone_nav_h();
+    int y0=sy+sbh, y1=sy+sh-nh;
+    fill_rect(sx,y0,sw,y1-y0,c_win_bg());
+    int pt=phone_ts;
+    ptext2(sx+28*pt,y0+16*pt,"Semua aplikasi",c_text());
+    int pillw=360*pt+40; if(pillw>sw-56*pt)pillw=sw-56*pt;
+    phone_search_pill(sx+(sw-pillw)/2,y0+16*pt+26*pt,pillw,26*pt+14);
+    static const char*labels[APP_COUNT]={"Welcome","Settings","Notes","Calc","About","Files","Terminal"};
+    int gapg=16*pt+8;
+    int sz=(sw-56*pt-6*gapg)/7;
+    int maxsz=84*pt+24; if(sz>maxsz)sz=maxsz;
+    int minsz=54*pt+16; if(sz<minsz)sz=minsz;
+    int totalw=7*sz+6*gapg;
+    int gx=sx+(sw-totalw)/2;
+    int gy=y0+16*pt+26*pt+26*pt+14+30*pt;
+    for(int i=0;i<APP_COUNT;i++)
+        phone_icon(gx+i*(sz+gapg),gy,sz,i,labels[i],0);
+}
 static void draw_phone_shell(void){
     int px,py,pw,ph;
     phone_rect(&px,&py,&pw,&ph);
@@ -1430,25 +1534,37 @@ static void draw_phone_shell(void){
                 int dx=xx-cen[i][0],dy=yy-cen[i][1];
                 if(dx*dx+dy*dy>R*R)put_pixel(xx,yy,0xFF111318);
             }
-    /* punch-hole camera */
-    fill_circle(sx+sw/2,sy+9*pt+5,4*pt+2,0xFF000000);
-    fill_circle(sx+sw/2-1,sy+9*pt+4,pt+1,0xFF2F6FED);
+    /* punch-hole camera (top-center portrait, top-left landscape) */
+    {
+        int camx=(fb_width>fb_height)?(sx+18*pt+6):(sx+sw/2);
+        fill_circle(camx,sy+9*pt+5,4*pt+2,0xFF000000);
+        fill_circle(camx-1,sy+9*pt+4,pt+1,0xFF2F6FED);
+    }
     /* content clipped to screen */
     clip_on=true; clip_x0=sx; clip_y0=sy; clip_x1=sx+sw; clip_y1=sy+sh;
     if(locked){
-        draw_phone_lock_screen(sx,sy,sw,sh);
+        if(fb_width>fb_height)draw_lock();
+        else draw_phone_lock_screen(sx,sy,sw,sh);
     }else if(phone_view==PV_HOME){
-        draw_phone_home(sx,sy,sw,sh);
+        if(fb_width>fb_height)draw_phone_home_land(sx,sy,sw,sh);
+        else draw_phone_home(sx,sy,sw,sh);
     }else if(phone_view==PV_DRAWER){
-        draw_phone_drawer(sx,sy,sw,sh);
+        if(fb_width>fb_height)draw_phone_drawer_land(sx,sy,sw,sh);
+        else draw_phone_drawer(sx,sy,sw,sh);
     }else if(phone_view==PV_RECENTS){
         draw_phone_recents(sx,sy,sw,sh);
     }else if(phone_view==PV_APP&&phone_app>=0){
         if(phone_trans!=PTR_NONE&&anim_on&&anim_from_valid){
             /* icon under the expanding/shrinking app card */
-            if(anim_under_view==PV_DRAWER)draw_phone_drawer(sx,sy,sw,sh);
+            if(anim_under_view==PV_DRAWER){
+                if(fb_width>fb_height)draw_phone_drawer_land(sx,sy,sw,sh);
+                else draw_phone_drawer(sx,sy,sw,sh);
+            }
             else if(anim_under_view==PV_RECENTS)draw_phone_recents(sx,sy,sw,sh);
-            else draw_phone_home(sx,sy,sw,sh);
+            else{
+                if(fb_width>fb_height)draw_phone_home_land(sx,sy,sw,sh);
+                else draw_phone_home(sx,sy,sw,sh);
+            }
             int e=phone_ease();
             int ax=phone_lerp(anim_from_x,sx,e);
             int ay=phone_lerp(anim_from_y,sy,e);
@@ -1470,7 +1586,7 @@ static void draw_phone_shell(void){
             draw_phone_app(sx,sy,sw,sh);
         }
     }
-    draw_phone_status(sx,sy,sw);
+    if(!locked)draw_phone_status(sx,sy,sw);
     if(!locked)draw_phone_nav(sx,sy,sw,sh);
     clip_on=false;
 }
@@ -1573,7 +1689,11 @@ static void handle_click(int x,int y){
         if(c->layer==L_DESKTOP&&top>=0)continue;
         last_click_x=c->x; last_click_y=c->y; last_click_w=c->w; last_click_h=c->h;
         switch(c->action){
-            case A_OPEN:open_app(c->param); start_open=false; break;
+            case A_OPEN:
+                if(phone_mode){
+                    if(phone_trans==PTR_NONE)start_phone_open(c->param,true,last_click_x,last_click_y,last_click_w,last_click_h);
+                }else open_app(c->param);
+                start_open=false; break;
             case A_START:start_open=!start_open; break;
             case A_CLOSE:close_win(c->param); break;
             case A_MIN:wins[c->param].min=true; if(focused==c->param)focused=-1; break;
