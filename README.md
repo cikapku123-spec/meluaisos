@@ -7,7 +7,8 @@ OS hobi 64-bit sederhana dengan UI grafis (framebuffer) yang bisa dijalankan di 
 - Mode grafis **framebuffer** resolusi tinggi (bukan VGA teks/pixel chunk)
 - UI berwarna double-buffered: gradient background, taskbar, start menu, ikon desktop, kursor mouse
 - Window bisa digeser, di-close, di-minimize, di-maximize (animasi buka/slide halus)
-- Aplikasi: Welcome (+terminal), Settings (tema wallpaper, dark mode, animasi, ikon), Notes, Calculator, About
+- Aplikasi: Welcome, Settings (tema wallpaper, dark mode, animasi, ikon, ganti password, lock), Notes (Simpan ke Files), Calculator, About, Files (explorer virtual), Terminal/CMD (`help`, `ls`, `open`, `wallpaper`, `lock`, dll)
+- Lock screen dengan jam besar + password (default `1234`, bisa diganti di Settings)
 - Input keyboard (PS/2) + mouse (PS/2, klik/drag)
 
 ## Struktur
