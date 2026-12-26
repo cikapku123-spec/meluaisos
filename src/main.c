@@ -196,7 +196,7 @@ static void text_shadow(int x,int y,const char*s,uint32_t c){
 }
 
 /* clickables */
-enum { A_OPEN=1,A_START,A_CLOSE,A_MIN,A_MAX,A_TASK,A_SETTING,A_CALC };
+enum { A_OPEN=1,A_START,A_CLOSE,A_MIN,A_MAX,A_TASK,A_SETTING,A_CALC,A_LOCK,A_EXPL_OPEN,A_EXPL_BACK,A_EXPL_OPEN_FILE,A_NOTES_SAVE };
 enum { L_DESKTOP=0,L_WINDOW=1,L_START=2,L_TASKBAR=3 };
 typedef struct {int x,y,w,h,action,param,win,layer;} Click;
 static Click clicks[320]; static int click_count=0;
@@ -209,6 +209,11 @@ static bool hit_click(const Click*c,int x,int y){return x>=c->x&&y>=c->y&&x<c->x
 /* theme / wallpaper */
 static bool dark_mode=false, anim_on=true, show_icons=true;
 static int theme_idx=0;
+/* lock screen & password (default 1234, ganti di Settings) */
+static char password_buf[32]="1234";
+static char pw_attempt[32]; static int pw_attempt_len=0;
+static char pw_input[32]; static int pw_input_len=0;
+static bool pw_edit=false, locked=false, lock_failed=false;
 typedef struct {uint32_t top,bottom,blob1,blob2; const char*name;} Theme;
 static const Theme themes[4]={
     {0xFF081A3A,0xFF0E5A7A,0xFF00A8FF,0xFF7C4DFF,"Ocean"},
@@ -248,7 +253,7 @@ static uint32_t c_border(void){return dark_mode?0xFF3A4A68:0xFFB9C9DE;}
 static uint32_t c_titlebar(void){return dark_mode?0xFF0D1220:0xFF1B2A47;}
 
 /* apps & windows */
-enum { APP_WELCOME=0,APP_SETTINGS,APP_NOTES,APP_CALC,APP_ABOUT,APP_COUNT };
+enum { APP_WELCOME=0,APP_SETTINGS,APP_NOTES,APP_CALC,APP_ABOUT,APP_FILES,APP_TERMINAL,APP_COUNT };
 typedef struct {const char*name; uint32_t color; char glyph;} AppDef;
 static const AppDef app_defs[APP_COUNT]={
     {"Welcome",0xFF2F6FED,'W'},
@@ -256,6 +261,8 @@ static const AppDef app_defs[APP_COUNT]={
     {"Notes",0xFFF2A93B,'N'},
     {"Calculator",0xFF27AE60,'='},
     {"About",0xFF7C4DFF,'i'},
+    {"Files",0xFFF2793B,'F'},
+    {"Terminal",0xFF222222,'>'},
 };
 typedef struct {
     bool open,min,max;
@@ -318,6 +325,8 @@ static void default_size(int app,int*ow,int*oh){
         case APP_NOTES:w=500;h=330;break;
         case APP_CALC:w=270;h=320;break;
         case APP_ABOUT:w=430;h=310;break;
+        case APP_FILES:w=520;h=340;break;
+        case APP_TERMINAL:w=520;h=330;break;
     }
     *ow=w*ts; *oh=h*ts;
     if(*ow>(int)fb_width-24)*ow=(int)fb_width-24;
@@ -359,12 +368,18 @@ static void term_new_line(const char*s){
 static void term_init(void){
     term_count=0;
     term_new_line("Meluis OS 17 shell");
-    term_new_line("Ketik bebas - Enter = prompt baru");
+    term_new_line("Ketik help untuk daftar perintah");
     term_new_line(term_prompt);
 }
+static void cmd_exec(const char*cmd);
 static void term_add_char(char c){
     char*line=term_lines[term_cur];
     if(c=='\n'){
+        char cmdbuf[TERM_LINE_LEN];
+        const char*src=line+strlen(term_prompt);
+        int ci=0; while(src[ci]&&ci<TERM_LINE_LEN-1){cmdbuf[ci]=src[ci];ci++;}
+        cmdbuf[ci]=0;
+        cmd_exec(cmdbuf);
         term_new_line(term_prompt);
     }else if(c=='\b'){
         size_t len=strlen(line);
@@ -430,6 +445,149 @@ static void calc_key(char k){
     ui_dirty=true;
 }
 
+/* virtual filesystem (in-RAM) + explorer state */
+typedef struct {char path[48]; bool is_dir; bool is_img; char content[160];} VEntry;
+static VEntry vfs[24]; static int vfs_count=0;
+static char expl_dir[48]="/"; static int expl_sel=-1;
+static char notes_path[48]="";
+static const char*entry_name(const char*path){const char*last=path;for(const char*p=path;*p;p++)if(*p=='/')last=p;return last+1;}
+static bool parent_is(const char*path,const char*dir){
+    const char*last=0; for(const char*p=path;*p;p++)if(*p=='/')last=p;
+    if(!last)return false;
+    if(last==path)return str_eq(dir,"/");
+    char parent[48]; int n=(int)(last-path); if(n>=47)return false;
+    for(int i=0;i<n;i++)parent[i]=path[i]; parent[n]=0;
+    return str_eq(parent,dir);
+}
+static int vfs_find(const char*path){for(int i=0;i<vfs_count;i++)if(str_eq(vfs[i].path,path))return i;return -1;}
+static void vfs_init(void){
+    struct {const char*path; bool is_dir; bool is_img; const char*content;} init[]={
+        {"/Documents",true,false,""},
+        {"/Pictures",true,false,""},
+        {"/Music",true,false,""},
+        {"/Downloads",true,false,""},
+        {"/readme.txt",false,false,"Selamat datang di Meluis OS 17.\nBuka Files untuk menjelajah."},
+        {"/Documents/catatan.txt",false,false,"Catatan pertama saya."},
+        {"/Documents/tugas.txt",false,false,"1. Coba File Explorer\n2. Ganti wallpaper\n3. Coba lock screen"},
+        {"/Pictures/wallpaper1.img",false,true,""},
+        {"/Pictures/foto1.img",false,true,""},
+        {"/Music/lagu1.mp3",false,false,"(file musik contoh)"},
+    };
+    vfs_count=0;
+    for(unsigned i=0;i<sizeof(init)/sizeof(init[0]);i++){
+        VEntry*e=&vfs[vfs_count++];
+        memset(e,0,sizeof(*e));
+        str_copy(e->path,init[i].path); e->is_dir=init[i].is_dir; e->is_img=init[i].is_img;
+        str_copy(e->content,init[i].content);
+    }
+}
+static void notes_save(void){
+    const char*path=notes_path[0]?notes_path:"/Documents/catatan.txt";
+    if(!notes_path[0])str_copy(notes_path,path);
+    int idx=vfs_find(path);
+    if(idx<0){
+        if(vfs_count>=24)return;
+        idx=vfs_count++; memset(&vfs[idx],0,sizeof(VEntry)); str_copy(vfs[idx].path,path);
+    }
+    int i=0;
+    while(i<(int)sizeof(vfs[idx].content)-1&&i<notes_len){vfs[idx].content[i]=notes_buf[i];i++;}
+    vfs[idx].content[i]=0;
+    ui_dirty=true;
+}
+/* terminal / CMD */
+static bool str_eq_ci(const char*a,const char*b){
+    while(*a&&*b){
+        char ca=*a,cb=*b;
+        if(ca>='A'&&ca<='Z')ca+=32;
+        if(cb>='A'&&cb<='Z')cb+=32;
+        if(ca!=cb)return false;
+        a++;b++;
+    }
+    return *a==0&&*b==0;
+}
+static void first_token(const char*cmd,char*out,int outsz){
+    int i=0;
+    while(cmd[i]&&cmd[i]!=' '&&i<outsz-1){char c=cmd[i];if(c>='A'&&c<='Z')c+=32;out[i]=c;i++;}
+    out[i]=0;
+}
+static void append_str(char*dst,const char*s){
+    int i=(int)strlen(dst); while(*s)dst[i++]=*s++; dst[i]=0;
+}
+static void cmd_exec(const char*cmd){
+    while(*cmd==' ')cmd++;
+    if(!*cmd)return;
+    char tok[24]; first_token(cmd,tok,sizeof(tok));
+    if(str_eq(tok,"help")){
+        term_new_line("Perintah: help clear echo sysinfo time");
+        term_new_line("  ls pwd open <app> wallpaper lock exit");
+        term_new_line("  open: welcome settings notes calc about files terminal");
+    }else if(str_eq(tok,"clear")){
+        term_count=0; term_cur=0;
+    }else if(str_eq(tok,"echo")){
+        const char*rest=cmd+4; while(*rest==' ')rest++;
+        term_new_line(rest);
+    }else if(str_eq(tok,"about")){
+        term_new_line("Meluis OS 17 - 64-bit hobby OS");
+        term_new_line("Boot: Limine, UI: framebuffer");
+    }else if(str_eq(tok,"sysinfo")||str_eq(tok,"ver")){
+        char res[32]; fmt_res(res);
+        char l1[64]="Layar: "; append_str(l1,res);
+        term_new_line(l1);
+        term_new_line("Mouse/keyboard: PS/2");
+    }else if(str_eq(tok,"time")||str_eq(tok,"date")){
+        char ck[16]; fmt_clock(ck);
+        char l[32]="Jam: "; append_str(l,ck);
+        term_new_line(l);
+    }else if(str_eq(tok,"ls")){
+        bool any=false;
+        for(int i=0;i<vfs_count;i++)if(parent_is(vfs[i].path,"/")){
+            char ln[64]=""; append_str(ln,entry_name(vfs[i].path));
+            if(vfs[i].is_dir)append_str(ln,"/");
+            term_new_line(ln); any=true;
+        }
+        if(!any)term_new_line("(kosong)");
+    }else if(str_eq(tok,"pwd")){
+        term_new_line("/");
+    }else if(str_eq(tok,"open")){
+        const char*rest=cmd+4; while(*rest==' ')rest++;
+        char appname[24]; first_token(rest,appname,sizeof(appname));
+        int app=-1;
+        if(str_eq(appname,"welcome")||str_eq(appname,"home"))app=APP_WELCOME;
+        else if(str_eq(appname,"settings"))app=APP_SETTINGS;
+        else if(str_eq(appname,"notes")||str_eq(appname,"notepad"))app=APP_NOTES;
+        else if(str_eq(appname,"calc")||str_eq(appname,"calculator"))app=APP_CALC;
+        else if(str_eq(appname,"about"))app=APP_ABOUT;
+        else if(str_eq(appname,"files")||str_eq(appname,"explorer"))app=APP_FILES;
+        else if(str_eq(appname,"terminal")||str_eq(appname,"cmd"))app=APP_TERMINAL;
+        if(app>=0){open_app(app); term_new_line("Membuka aplikasi...");}
+        else term_new_line("Aplikasi tidak ditemukan. Ketik help.");
+    }else if(str_eq(tok,"wallpaper")){
+        const char*rest=cmd+9; while(*rest==' ')rest++;
+        if(!*rest){
+            theme_idx=(theme_idx+1)%4; render_wallpaper_cache();
+            char l[48]="Wallpaper: "; append_str(l,themes[theme_idx].name);
+            term_new_line(l);
+        }else{
+            char wname[24]; first_token(rest,wname,sizeof(wname));
+            bool found=false;
+            for(int i=0;i<4;i++)if(str_eq_ci(wname,themes[i].name)){
+                theme_idx=i; render_wallpaper_cache(); found=true;
+                char l[48]="Wallpaper: "; append_str(l,themes[i].name);
+                term_new_line(l);
+                break;
+            }
+            if(!found)term_new_line("Tema tidak ada. Coba: ocean sunset forest graphite");
+        }
+    }else if(str_eq(tok,"lock")){
+        locked=true; pw_attempt_len=0; pw_attempt[0]=0; lock_failed=false;
+    }else if(str_eq(tok,"exit")){
+        for(int i=0;i<8;i++)if(wins[i].open&&wins[i].app==APP_TERMINAL)close_win(i);
+    }else{
+        term_new_line("Perintah tidak dikenali. Ketik help.");
+    }
+    ui_dirty=true;
+}
+
 /* buttons */
 static void draw_button(int x,int y,int w,int h,const char*label,bool primary,int action,int param,int win,int layer){
     fill_rrect(x,y,w,h,(h/2>10*ts?10*ts:h/3),primary?0xFF2F6FED:(dark_mode?0xFF2A3752:0xFFE2EAF4));
@@ -455,58 +613,142 @@ static void content_welcome(Win*w,int ix,int iy,int iw,int ih){
     char line[96]; const char*pre="Resolusi layar: ";
     int li=0; while(pre[li]){line[li]=pre[li];li++;} int ri=0; while(res[ri])line[li++]=res[ri++]; line[li]=0;
     text(ix,by+bh+18*ts,line,c_muted());
-    /* terminal box */
-    int twd=iw, tht=86*ts+20;
-    int ty=iy+ih-tht;
-    if(ty>by+bh+30*ts){
-        fill_rrect(ix,ty,twd,tht,8*ts,dark_mode?0xFF0B101C:0xFFFFFFFF);
-        draw_rect_outline(ix,ty,twd,tht,c_border());
-        fill_rect(ix,ty,twd,16*ts+8,c_panel());
-        text(ix+10*ts,ty+4*ts,"Terminal",c_text());
-        int lh=16*ts+4*ts;
-        int visible=(tht-22*ts)/lh;
-        int start=term_count-visible; if(start<0)start=0;
-        for(int i=start;i<term_count;i++)
-            text(ix+10*ts,ty+20*ts+(i-start)*lh,term_lines[i],dark_mode?0xFF7CFFB2:0xFF1A2436);
-    }
+    int by2=by+bh+18*ts+text_h()+16*ts;
+    draw_button(ix,by2,bw,bh,"Terminal",false,A_OPEN,APP_TERMINAL,-1,L_WINDOW);
+    draw_button(ix+bw+12*ts,by2,bw,bh,"Files",false,A_OPEN,APP_FILES,-1,L_WINDOW);
+    text(ix,by2+bh+18*ts,"Tips: ketik 'help' di Terminal (CMD).",c_muted());
+    text(ix,by2+bh+18*ts+text_h()+8*ts,"Password lock screen default: 1234",c_muted());
+    (void)ih;
 }
 static void content_settings(Win*w,int ix,int iy,int iw,int ih){
     (void)ih;
     text(ix,iy,"Settings",c_text());
     int row_h=24*ts+14;
     int bw=130*ts,bh=20*ts+10;
-    struct Row{const char*label; const char*btn; int setting;} rows[4]={
+    struct Row{const char*label; const char*btn; int setting;} rows[6]={
         {"Wallpaper theme",themes[theme_idx].name,0},
         {"Dark mode",dark_mode?"ON":"OFF",1},
         {"Animations",anim_on?"ON":"OFF",2},
         {"Desktop icons",show_icons?"ON":"OFF",3},
+        {"Password lock screen","Ganti",4},
+        {"Lock screen","Lock",5},
     };
-    for(int i=0;i<4;i++){
+    for(int i=0;i<6;i++){
         int ry=iy+text_h()+16*ts+i*row_h;
         text(ix,ry+(bh-text_h())/2,rows[i].label,c_muted());
         draw_button(ix+iw-bw,ry,bw,bh,rows[i].btn,false,A_SETTING,rows[i].setting,-1,L_WINDOW);
     }
     char res[32]; fmt_res(res);
-    text(ix,iy+text_h()+16*ts+4*row_h+14*ts,"Klik tombol untuk mengubah.",c_muted());
-    text(ix,iy+text_h()+16*ts+4*row_h+34*ts,res,c_muted());
+    int fy=iy+text_h()+16*ts+6*row_h+14*ts;
+    if(pw_edit){
+        char dots[40]="*"; int di=0; while(di<pw_input_len&&di<32){dots[di]='*';di++;} dots[di]=0;
+        char pl[96]="Password baru: "; append_str(pl,dots);
+        text(ix,fy,pl,c_text());
+        text(ix,fy+text_h()+8*ts,"Enter = simpan, maks 4+ karakter",c_muted());
+    }else{
+        text(ix,fy,"Klik tombol untuk mengubah.",c_muted());
+    }
+    text(ix,fy+text_h()*2+24*ts,res,c_muted());
     (void)w;
 }
 static void content_notes(Win*w,int ix,int iy,int iw,int ih){
     (void)w;
-    fill_rrect(ix,iy,iw,ih,8*ts,dark_mode?0xFF1B2436:0xFFFFFFFF);
-    draw_rect_outline(ix,iy,iw,ih,c_border());
+    int hh=text_h()+12*ts;
+    text(ix,iy,notes_path[0]?notes_path:"catatan baru",c_muted());
+    int sw=90*ts+16, sh=18*ts+8;
+    draw_button(ix+iw-sw,iy-2*ts,sw,sh,"Simpan",true,A_NOTES_SAVE,0,-1,L_WINDOW);
+    int ey=iy+hh+8*ts, eh=ih-hh-8*ts;
+    if(eh<30)eh=30;
+    fill_rrect(ix,ey,iw,eh,8*ts,dark_mode?0xFF1B2436:0xFFFFFFFF);
+    draw_rect_outline(ix,ey,iw,eh,c_border());
     int lh=16*ts+5*ts;
-    int cx=ix+12*ts, cy=iy+12*ts, endx=cx, endy=cy;
+    int cx=ix+12*ts, cy=ey+12*ts, endx=cx, endy=cy;
     for(int i=0;i<notes_len;i++){
         char c=notes_buf[i];
         if(c=='\n'){cx=ix+12*ts;cy+=lh;endx=cx;endy=cy;continue;}
         if(cx+8*ts>ix+iw-12*ts){cx=ix+12*ts;cy+=lh;}
-        if(cy+text_h()>iy+ih-10*ts)break;
+        if(cy+text_h()>ey+eh-10*ts)break;
         if(ts==2)draw_char_aa(cx,cy,c,c_text()); else draw_char_px(cx,cy,c,c_text(),1);
         cx+=8*ts; endx=cx; endy=cy;
     }
     if(((timer_ticks/50)%2)==0&&focused>=0)
         draw_rect_outline(endx,endy,4*ts+2,text_h(),0xFF2F6FED);
+}
+static void content_terminal(Win*w,int ix,int iy,int iw,int ih){
+    (void)w;
+    fill_rrect(ix,iy,iw,ih,8*ts,dark_mode?0xFF0B101C:0xFF10233F);
+    draw_rect_outline(ix,iy,iw,ih,c_border());
+    int lh=16*ts+4*ts;
+    int visible=(ih-20*ts)/lh;
+    int start=term_count-visible; if(start<0)start=0;
+    uint32_t col=dark_mode?0xFF7CFFB2:0xFFCFFFE0;
+    for(int i=start;i<term_count;i++){
+        if(iy+16*ts+(i-start)*lh+text_h()>iy+ih-8*ts)break;
+        text(ix+10*ts,iy+10*ts+(i-start)*lh,term_lines[i],col);
+    }
+}
+static void content_files(Win*w,int ix,int iy,int iw,int ih){
+    (void)w;
+    int bh=20*ts+10;
+    bool is_root=str_eq(expl_dir,"/");
+    if(!is_root)draw_button(ix,iy,56*ts+20,bh,"< Back",false,A_EXPL_BACK,0,-1,L_WINDOW);
+    text(ix+(is_root?0:76*ts+22),iy+(bh-text_h())/2,expl_dir,c_text());
+    int list_y=iy+bh+14*ts;
+    int row_h=24*ts+12;
+    int list_w=iw;
+    int max_rows=(ih-(bh+14*ts))*3/5/row_h;
+    if(max_rows<1)max_rows=1;
+    int shown=0;
+    for(int i=0;i<vfs_count&&shown<max_rows;i++){
+        if(!parent_is(vfs[i].path,expl_dir))continue;
+        int ry=list_y+shown*row_h;
+        uint32_t ic=vfs[i].is_dir?0xFF4FA3FF:(vfs[i].is_img?0xFF9B6BFF:0xFF8A9AB5);
+        fill_rrect(ix,ry+(row_h-(20*ts+8))/2,26*ts+12,20*ts+8,6*ts,ic);
+        char gl[2]={(vfs[i].is_dir?'D':(vfs[i].is_img?'I':'F')),0};
+        text(ix+(26*ts+12-text_w(gl))/2,ry+(row_h-text_h())/2,gl,0xFFFFFFFF);
+        char nm[64]=""; append_str(nm,entry_name(vfs[i].path));
+        if(vfs[i].is_dir)append_str(nm,"/");
+        text(ix+44*ts+16,ry+(row_h-text_h())/2,nm,c_text());
+        if(expl_sel==i)draw_rect_outline(ix-2,ry-1,list_w+4,row_h+2,0xFF2F6FED);
+        add_click(ix,ry,list_w,row_h,A_EXPL_OPEN,i,-1,L_WINDOW);
+        shown++;
+    }
+    if(shown==0)text(ix,list_y,"(folder kosong)",c_muted());
+    int py=list_y+max_rows*row_h+14*ts;
+    int ph=iy+ih-py;
+    if(ph>40*ts){
+        fill_rrect(ix,py,iw,ph,8*ts,dark_mode?0xFF1B2436:0xFFFFFFFF);
+        draw_rect_outline(ix,py,iw,ph,c_border());
+        if(expl_sel>=0&&expl_sel<vfs_count&&parent_is(vfs[expl_sel].path,expl_dir)){
+            VEntry*e=&vfs[expl_sel];
+            text(ix+12*ts,py+10*ts,entry_name(e->path),c_text());
+            if(e->is_img){
+                int ix2=ix+12*ts, iy2=py+10*ts+text_h()+10*ts, iw2=iw-24*ts, ih2=ph-(text_h()+44*ts);
+                if(ih2>20){
+                    const uint32_t bands[5]={0xFF081A3A,0xFF0E5A7A,0xFF00A8FF,0xFF7C4DFF,0xFFFF9A3D};
+                    for(int b=0;b<5;b++)fill_rect(ix2,iy2+ih2*b/5,iw2,ih2/5+1,bands[b]);
+                    draw_rect_outline(ix2,iy2,iw2,ih2,c_border());
+                }
+            }else{
+                int cy2=py+10*ts+text_h()+10*ts;
+                const char*s=e->content;
+                while(*s&&cy2<py+ph-text_h()-8*ts){
+                    char ln[80]; int n=0;
+                    while(s[n]&&s[n]!='\n'&&n<76){ln[n]=s[n];n++;}
+                    ln[n]=0;
+                    text(ix+12*ts,cy2,ln,c_muted());
+                    cy2+=text_h()+6*ts;
+                    s+=n; if(*s=='\n')s++;
+                }
+                if(!e->is_dir){
+                    int bw2=80*ts+16;
+                    draw_button(ix+iw-bw2-12*ts,py+ph-bh-12*ts,bw2,bh,"Buka",true,A_EXPL_OPEN_FILE,expl_sel,-1,L_WINDOW);
+                }
+            }
+        }else{
+            text(ix+12*ts,py+10*ts,"Pilih file untuk melihat isinya.",c_muted());
+        }
+    }
 }
 static void content_calc(Win*w,int ix,int iy,int iw,int ih){
     (void)w;(void)ih;
@@ -574,6 +816,8 @@ static void draw_window(Win*w,int slot){
         case APP_NOTES:content_notes(w,ix,iy,iw,ih);break;
         case APP_CALC:content_calc(w,ix,iy,iw,ih);break;
         case APP_ABOUT:content_about(w,ix,iy,iw,ih);break;
+        case APP_FILES:content_files(w,ix,iy,iw,ih);break;
+        case APP_TERMINAL:content_terminal(w,ix,iy,iw,ih);break;
         default:break;
     }
     for(int i=saved_clicks;i<click_count;i++)if(clicks[i].win==-1)clicks[i].win=slot;
@@ -600,8 +844,12 @@ static void draw_desktop(void){
     if(!show_icons)return;
     int cellw=44*ts+30, cellh=46*ts+30;
     int box=22*ts+12;
+    int per_col=((int)fb_height-task_h()-30)/cellh;
+    if(per_col<1)per_col=1;
+    if(per_col>5)per_col=5;
     for(int i=0;i<APP_COUNT;i++){
-        int x=16*ts+6, y=18*ts+10+i*cellh;
+        int col=i/per_col, row=i%per_col;
+        int x=16*ts+6+col*cellw, y=18*ts+10+row*cellh;
         fill_rrect(x,y,box,box,10*ts,app_defs[i].color);
         char gl[2]={app_defs[i].glyph,0};
         text(x+(box-text_w(gl))/2,y+(box-text_h())/2,gl,0xFFFFFFFF);
@@ -612,7 +860,7 @@ static void draw_desktop(void){
 }
 static void draw_start_menu(void){
     if(!start_open)return;
-    int mw=170*ts+60, mh=APP_COUNT*(26*ts+16)+52*ts+20;
+    int mw=170*ts+60, mh=(44*ts+14)+APP_COUNT*(34*ts+12)+(34*ts+16)+16*ts;
     int mx=10*ts, my=(int)fb_height-task_h()-mh-10*ts;
     fill_rect_alpha(mx,my,mw,mh,0xFF0D1628,235);
     fill_rrect(mx,my,mw,mh,12*ts,0xFF101A2E);
@@ -630,6 +878,12 @@ static void draw_start_menu(void){
         add_click(mx,y-4,mw-16*ts,34*ts+8,A_OPEN,i,-1,L_START);
         y+=34*ts+12;
     }
+    fill_rrect(mx+12*ts,y,mw-24*ts,34*ts+8,10*ts,0xFFB84A2B);
+    {
+        const char*lb="Lock screen";
+        text(mx+(mw-text_w(lb))/2,y+(34*ts+8-text_h())/2,lb,0xFFFFFFFF);
+    }
+    add_click(mx+12*ts,y,mw-24*ts,34*ts+8,A_LOCK,0,-1,L_START);
 }
 static void draw_taskbar(void){
     int th=task_h(), y=(int)fb_height-th;
@@ -670,6 +924,39 @@ static void draw_cursor(int x,int y){
     }
 }
 
+/* lock screen */
+static void draw_lock(void){
+    fill_rect_alpha(0,0,(int)fb_width,(int)fb_height,0x000000,150);
+    int cx=(int)fb_width/2;
+    int r=30*ts+14;
+    int cy=(int)fb_height/3;
+    fill_circle(cx,cy,r,0xFF2F6FED);
+    text(cx-8*ts,cy-text_h()/2,"M",0xFFFFFFFF);
+    const char*nm="Meluis OS 17";
+    text(cx-text_w(nm)/2,cy+r+16*ts,nm,0xFFFFFFFF);
+    char clock[16]; fmt_clock(clock);
+    int bs=(ts==2)?6:4;
+    int clock_y=cy+r+16*ts+text_h()+18*ts;
+    draw_string_px(cx-(int)strlen(clock)*8*bs/2,clock_y,clock,0xFFFFFFFF,bs);
+    int by=clock_y+16*bs+26*ts;
+    int box_w=170*ts+60, box_h=24*ts+14;
+    int bx=cx-box_w/2;
+    fill_rrect(bx,by,box_w,box_h,10*ts,0xFF101A2E);
+    draw_rect_outline(bx,by,box_w,box_h,lock_failed?0xFFE05A5A:0xFF5A7AB0);
+    if(pw_attempt_len==0){
+        text(bx+14*ts,by+(box_h-text_h())/2,"Password",0xFF8A9AB5);
+    }else{
+        int dx=bx+14*ts;
+        for(int i=0;i<pw_attempt_len;i++){draw_char_px(dx,by+(box_h-16)/2,'*',0xFFFFFFFF,1);dx+=8*ts;}
+    }
+    if(lock_failed){
+        const char*em="Password salah, coba lagi";
+        text(cx-text_w(em)/2,by+box_h+12*ts,em,0xFFFF8A8A);
+    }
+    const char*hint="Ketik password lalu Enter - default: 1234";
+    text(cx-text_w(hint)/2,by+box_h+12*ts+text_h()+8*ts,hint,0xFFB9CCE8);
+}
+
 /* compositor */
 static void present(void){
     if(!use_backbuf)return;
@@ -692,6 +979,12 @@ static void render_frame(void){
         scr=fb_ptr; scr_pitch=fb_pitch_pixels;
         draw_wallpaper();
     }
+    if(locked){
+        draw_lock();
+        draw_cursor(mouse_x,mouse_y);
+        present();
+        return;
+    }
     draw_desktop();
     for(int i=0;i<zcount;i++)draw_window(&wins[zorder[i]],zorder[i]);
     draw_start_menu();
@@ -707,10 +1000,13 @@ static void handle_settings(int idx){
         case 1:dark_mode=!dark_mode; break;
         case 2:anim_on=!anim_on; if(!anim_on)for(int i=0;i<8;i++)wins[i].anim=14; break;
         case 3:show_icons=!show_icons; break;
+        case 4:pw_edit=true; pw_input_len=0; pw_input[0]=0; break;
+        case 5:locked=true; pw_attempt_len=0; pw_attempt[0]=0; lock_failed=false; break;
     }
     ui_dirty=true;
 }
 static void handle_click(int x,int y){
+    if(locked)return;
     int top=top_win_at(x,y);
     for(int i=click_count-1;i>=0;i--){
         Click*c=&clicks[i];
@@ -727,8 +1023,33 @@ static void handle_click(int x,int y){
                 if(focused==c->param&&!wins[c->param].min){wins[c->param].min=true;focused=-1;}
                 else focus_win(c->param);
                 break;
-            case A_SETTING:handle_settings(c->param); break;
-            case A_CALC:calc_key((char)c->param); break;
+            case A_SETTING:if(c->win>=0)focus_win(c->win); handle_settings(c->param); break;
+            case A_CALC:if(c->win>=0)focus_win(c->win); calc_key((char)c->param); break;
+            case A_LOCK:locked=true; pw_attempt_len=0; pw_attempt[0]=0; lock_failed=false; start_open=false; break;
+            case A_EXPL_BACK:{
+                int len=(int)strlen(expl_dir); int pos=-1;
+                for(int i=len-1;i>=0;i--)if(expl_dir[i]=='/'){pos=i;break;}
+                if(pos<=0)str_copy(expl_dir,"/"); else expl_dir[pos]=0;
+                expl_sel=-1; break;
+            }
+            case A_EXPL_OPEN:{
+                VEntry*e=&vfs[c->param];
+                if(e->is_dir){str_copy(expl_dir,e->path); expl_sel=-1;}
+                else expl_sel=c->param;
+                break;
+            }
+            case A_EXPL_OPEN_FILE:{
+                VEntry*e=&vfs[c->param];
+                if(!e->is_img){
+                    int i=0;
+                    while(e->content[i]&&i<(int)sizeof(notes_buf)-1){notes_buf[i]=e->content[i];i++;}
+                    notes_buf[i]=0; notes_len=i;
+                    str_copy(notes_path,e->path);
+                    open_app(APP_NOTES);
+                }
+                break;
+            }
+            case A_NOTES_SAVE:if(c->win>=0)focus_win(c->win); notes_save(); break;
             default:break;
         }
         ui_dirty=true; return;
@@ -746,9 +1067,38 @@ static void handle_click(int x,int y){
     ui_dirty=true;
 }
 static void process_key(char ch){
+    if(locked){
+        if(ch=='\n'){
+            if(str_eq(pw_attempt,password_buf)){locked=false;lock_failed=false;}
+            else lock_failed=true;
+            pw_attempt_len=0; pw_attempt[0]=0;
+        }else if(ch=='\b'){
+            if(pw_attempt_len>0)pw_attempt[--pw_attempt_len]=0;
+        }else if(ch==27){
+            pw_attempt_len=0; pw_attempt[0]=0;
+        }else if(ch>=32&&ch<127&&pw_attempt_len<31){
+            pw_attempt[pw_attempt_len++]=ch; pw_attempt[pw_attempt_len]=0;
+        }
+        ui_dirty=true;
+        return;
+    }
+    if(focused>=0&&wins[focused].open&&wins[focused].app==APP_SETTINGS&&pw_edit){
+        if(ch=='\n'){
+            if(pw_input_len>0)str_copy(password_buf,pw_input);
+            pw_edit=false;
+        }else if(ch=='\b'){
+            if(pw_input_len>0)pw_input[--pw_input_len]=0;
+        }else if(ch==27){
+            pw_edit=false;
+        }else if(ch>=32&&ch<127&&pw_input_len<31){
+            pw_input[pw_input_len++]=ch; pw_input[pw_input_len]=0;
+        }
+        ui_dirty=true;
+        return;
+    }
     if(focused<0||!wins[focused].open||wins[focused].min)return;
     switch(wins[focused].app){
-        case APP_WELCOME:term_add_char(ch);break;
+        case APP_TERMINAL:term_add_char(ch);break;
         case APP_NOTES:notes_add_char(ch);break;
         case APP_CALC:
             if(ch=='\n')calc_key('=');
@@ -905,7 +1255,7 @@ void kernel_main(void){
     if(use_backbuf){scr=backbuf;scr_pitch=fb_width;}
     else{scr=fb_ptr;scr_pitch=fb_pitch_pixels;}
 
-    term_init(); notes_init();
+    term_init(); notes_init(); vfs_init();
     render_wallpaper_cache();
     open_app(APP_WELCOME);
     mouse_x=(int)fb_width/2; mouse_y=(int)fb_height/2;
