@@ -5,9 +5,10 @@ OS hobi 64-bit sederhana dengan UI grafis (framebuffer) yang bisa dijalankan di 
 ## Fitur
 - Boot 64-bit lewat **Limine** (BIOS & UEFI)
 - Mode grafis **framebuffer** resolusi tinggi (bukan VGA teks/pixel chunk)
-- UI berwarna: gradient background, taskbar, window, ikon desktop, kursor mouse
-- Input keyboard (PS/2) + mouse (PS/2)
-- Terminal mini di dalam window untuk mengetik
+- UI berwarna double-buffered: gradient background, taskbar, start menu, ikon desktop, kursor mouse
+- Window bisa digeser, di-close, di-minimize, di-maximize (animasi buka/slide halus)
+- Aplikasi: Welcome (+terminal), Settings (tema wallpaper, dark mode, animasi, ikon), Notes, Calculator, About
+- Input keyboard (PS/2) + mouse (PS/2, klik/drag)
 
 ## Struktur
 - `src/main.c`      — kernel + UI + input
@@ -47,12 +48,12 @@ make run
 ```
 atau manual:
 ```bash
-qemu-system-x86_64 -M q35 -m 256M -cdrom meluis-os17.iso
+qemu-system-x86_64 -M q35 -m 512M -cdrom meluis-os17.iso
 ```
 
 ## Jalankan di VirtualBox
 1. Buat VM baru: Type **Other**, Version **Other/Unknown (64-bit)**.
-2. RAM minimal 256 MB.
+2. RAM minimal 512 MB (buat back-buffer UI).
 3. Jangan perlu hard disk.
 4. Di **Settings > Storage**, attach `meluis-os17.iso` ke optical drive.
 5. Di **Settings > System**, aktifkan **EFI** (opsional, bisa juga BIOS) dan pastikan I/O APIC aktif.
