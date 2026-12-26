@@ -601,7 +601,7 @@ static void draw_button(int x,int y,int w,int h,const char*label,bool primary,in
 /* app contents */
 static void content_welcome(Win*w,int ix,int iy,int iw,int ih){
     int th=title_h();
-    text(ix,iy,"Selamat datang di Meluis OS 17",0xFF1F4FA3);
+    text(ix,iy,"Selamat datang di Meluis OS 17",dark_mode?0xFF7FB2FF:0xFF1F4FA3);
     text(ix,iy+text_h()+8*ts,"OS 64-bit dengan UI framebuffer berwarna.",c_muted());
     int by=iy+text_h()*2+22*ts;
     int bw=120*ts,bh=20*ts+12;
@@ -798,12 +798,12 @@ static void draw_window(Win*w,int slot){
     if(anim_on&&w->anim<14)dy+=(14-w->anim)*2;
     int th=title_h(), pd=pad_ui();
     /* shadow */
-    for(int i=3;i>=1;i--)fill_rect_alpha(dx-2*i+3,dy-2*i+5,dw+4*i,dh+4*i,0x000000,(uint8_t)(10*i));
+    for(int i=6;i>=1;i--)fill_rect_alpha(dx-2*i+4,dy-2*i+7,dw+4*i,dh+4*i,0x000000,(uint8_t)(7*i));
     /* body + border */
-    fill_rrect(dx-1,dy-1,dw+2,dh+2,12*ts,c_border());
-    fill_rrect(dx,dy,dw,dh,12*ts,c_win_bg());
-    fill_rrect(dx,dy,dw,th,12*ts,c_titlebar());
-    fill_rect(dx,dy+th-12*ts,dw,12*ts,c_titlebar());
+    fill_rrect(dx-1,dy-1,dw+2,dh+2,18*ts,c_border());
+    fill_rrect(dx,dy,dw,dh,18*ts,c_win_bg());
+    fill_rrect(dx,dy,dw,th,18*ts,c_titlebar());
+    fill_rect(dx,dy+th-18*ts,dw,18*ts,c_titlebar());
     text(dx+pd,dy+(th-text_h())/2,w->title,0xFFFFFFFF);
     /* content (buttons registered with this slot) */
     int ix=dx+pd, iy=dy+th+pd, iw=dw-2*pd, ih=dh-th-2*pd;
@@ -827,16 +827,15 @@ static void draw_window(Win*w,int slot){
     int cx_close=dx+dw-14*ts-br;
     int cx_max=cx_close-(br*2+10*ts);
     int cx_min=cx_max-(br*2+10*ts);
-    fill_circle(cx_close,cyb,br,0xFFE05A5A);
-    draw_string_px(cx_close-4,cyb-8,"x",0xFFFFFFFF,1);
+    fill_circle(cx_close,cyb,br,0xFFFF5F57);
+    draw_string_px(cx_close-4,cyb-8,"x",0xFF7A1F1A,1);
     add_click(cx_close-br-3,cyb-br-3,(br+3)*2,(br+3)*2,A_CLOSE,slot,slot,L_WINDOW);
-    fill_circle(cx_max,cyb,br,dark_mode?0xFF3A4A68:0xFF46587A);
-    draw_rect_outline(cx_max-br/2,cyb-br/2,br,br,0xFFFFFFFF);
+    fill_circle(cx_max,cyb,br,0xFF28CA42);
+    draw_rect_outline(cx_max-br/2,cyb-br/2,br,br,0xFF0B4D16);
     add_click(cx_max-br-3,cyb-br-3,(br+3)*2,(br+3)*2,A_MAX,slot,slot,L_WINDOW);
-    fill_circle(cx_min,cyb,br,dark_mode?0xFF3A4A68:0xFF46587A);
-    fill_rect(cx_min-br/2,cyb-1,br,2,0xFFFFFFFF);
+    fill_circle(cx_min,cyb,br,0xFFFFBD2E);
+    fill_rect(cx_min-br/2,cyb-1,br,2,0xFF7A5510);
     add_click(cx_min-br-3,cyb-br-3,(br+3)*2,(br+3)*2,A_MIN,slot,slot,L_WINDOW);
-    if(focused==slot)draw_rect_outline(dx,dy,dw,dh,0xFF2F6FED);
 }
 
 /* desktop / start / taskbar */
@@ -887,7 +886,7 @@ static void draw_start_menu(void){
 }
 static void draw_taskbar(void){
     int th=task_h(), y=(int)fb_height-th;
-    fill_rect(0,y,(int)fb_width,th,0xFF0D1628);
+    fill_rect_alpha(0,y,(int)fb_width,th,0xFF0D1628,222);
     fill_rect(0,y,(int)fb_width,1,0xFF3A4A6A);
     int bw=70*ts+24, bh=18*ts+10;
     int sx=8*ts, sy=y+(th-bh)/2;
