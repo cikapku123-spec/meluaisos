@@ -54,6 +54,9 @@ static uint32_t *backbuf, *wallbuf;
 static bool use_backbuf=false;
 static int ts=1; /* text scale */
 static volatile uint32_t timer_ticks=0; /* 100 Hz PIT */
+/* RTC (CMOS) */
+static int rtc_h=0,rtc_m=0,rtc_s=0,rtc_day=1,rtc_mon=1,rtc_year=2026;
+static bool rtc_valid=false;
 static bool ui_dirty=true;
 
 static bool clip_on=false;
@@ -82,6 +85,47 @@ static void fmt_clock(char*out){
     out[0]=(char)('0'+hh/10); out[1]=(char)('0'+hh%10); out[2]=':';
     out[3]=(char)('0'+mm/10); out[4]=(char)('0'+mm%10); out[5]=':';
     out[6]=(char)('0'+ss/10); out[7]=(char)('0'+ss%10); out[8]=0;
+}
+static uint8_t cmos_read(uint8_t reg){outb(0x70,reg); io_wait(); return inb(0x71);}
+static uint8_t bcd2bin(uint8_t v){return (uint8_t)(((v>>4)&0xF)*10+(v&0xF));}
+static void read_rtc(void){
+    if(cmos_read(0x0A)&0x80)return;
+    uint8_t regb=cmos_read(0x0B);
+    bool bcd=!(regb&0x04);
+    uint8_t sec=cmos_read(0x00),min=cmos_read(0x02),hr=cmos_read(0x04);
+    uint8_t day=cmos_read(0x07),mon=cmos_read(0x08),yr=cmos_read(0x09);
+    if(bcd){sec=bcd2bin(sec);min=bcd2bin(min);hr=bcd2bin(hr);day=bcd2bin(day);mon=bcd2bin(mon);yr=bcd2bin(yr);}
+    if(!(regb&0x02)){
+        bool pm=(hr&0x80)!=0; hr&=0x7F; if(bcd)hr=bcd2bin(hr);
+        if(pm&&hr<12)hr+=12;
+        if(!pm&&hr==12)hr=0;
+    }
+    if(sec>59||min>59||hr>23||day<1||day>31||mon<1||mon>12)return;
+    rtc_s=sec;rtc_m=min;rtc_h=hr;rtc_day=day;rtc_mon=mon;rtc_year=2000+yr;rtc_valid=true;
+}
+static void fmt_hm(char*out){
+    uint32_t hh,mm;
+    if(rtc_valid){hh=rtc_h;mm=rtc_m;}
+    else{uint32_t s=timer_ticks/100;hh=(s/3600)%24;mm=(s/60)%60;}
+    out[0]=(char)('0'+hh/10);out[1]=(char)('0'+hh%10);out[2]=':';
+    out[3]=(char)('0'+mm/10);out[4]=(char)('0'+mm%10);out[5]=0;
+}
+static void fmt_date(char*out){
+    static const char*wdays[7]={"Minggu","Senin","Selasa","Rabu","Kamis","Jumat","Sabtu"};
+    static const char*mons[12]={"Jan","Feb","Mar","Apr","Mei","Jun","Jul","Agu","Sep","Okt","Nov","Des"};
+    if(!rtc_valid){const char*s="Hari ini - Meluis OS 17";int i=0;while(s[i]){out[i]=s[i];i++;}out[i]=0;return;}
+    static const int tt[12]={0,3,2,5,0,3,5,1,4,6,2,4};
+    int y=rtc_year; if(rtc_mon<3)y--;
+    int wd=(y+y/4-y/100+y/400+tt[rtc_mon-1]+rtc_day)%7;
+    int o=0;
+    const char*w=wdays[wd]; while(*w)out[o++]=*w++;
+    out[o++]=','; out[o++]=' ';
+    char num[16]; fmt_u64(num,rtc_day); int i=0; while(num[i])out[o++]=num[i++];
+    out[o++]=' ';
+    const char*m=mons[rtc_mon-1]; while(*m)out[o++]=*m++;
+    out[o++]=' ';
+    fmt_u64(num,rtc_year); i=0; while(num[i])out[o++]=num[i++];
+    out[o]=0;
 }
 static int text_h(void){return 16*ts;}
 static int text_w(const char*s){return (int)strlen(s)*8*ts;}
@@ -202,7 +246,7 @@ static void text_shadow(int x,int y,const char*s,uint32_t c){
 }
 
 /* clickables */
-enum { A_OPEN=1,A_START,A_CLOSE,A_MIN,A_MAX,A_TASK,A_SETTING,A_CALC,A_LOCK,A_EXPL_OPEN,A_EXPL_BACK,A_EXPL_OPEN_FILE,A_NOTES_SAVE };
+enum { A_OPEN=1,A_START,A_CLOSE,A_MIN,A_MAX,A_TASK,A_SETTING,A_CALC,A_LOCK,A_EXPL_OPEN,A_EXPL_BACK,A_EXPL_OPEN_FILE,A_NOTES_SAVE,A_PHONE_OPEN,A_PHONE_BACK,A_PHONE_HOME,A_PHONE_DRAWER,A_PHONE_RECENTS,A_PHONE_SEARCH };
 enum { L_DESKTOP=0,L_WINDOW=1,L_START=2,L_TASKBAR=3 };
 typedef struct {int x,y,w,h,action,param,win,layer;} Click;
 static Click clicks[320]; static int click_count=0;
@@ -220,6 +264,12 @@ static char password_buf[32]="1234";
 static char pw_attempt[32]; static int pw_attempt_len=0;
 static char pw_input[32]; static int pw_input_len=0;
 static bool pw_edit=false, locked=false, lock_failed=false;
+/* phone UI state */
+static bool phone_mode=true;
+enum { PV_HOME=0,PV_APP,PV_DRAWER,PV_RECENTS };
+static int phone_view=PV_HOME;
+static int phone_app=-1;
+static int bat_pct=87;
 typedef struct {uint32_t top,bottom,blob1,blob2; const char*name;} Theme;
 static const Theme themes[4]={
     {0xFF081A3A,0xFF0E5A7A,0xFF00A8FF,0xFF7C4DFF,"Ocean"},
@@ -327,7 +377,7 @@ static void default_size(int app,int*ow,int*oh){
     int w=500,h=320;
     switch(app){
         case APP_WELCOME:w=560;h=350;break;
-        case APP_SETTINGS:w=500;h=400;break;
+        case APP_SETTINGS:w=500;h=430;break;
         case APP_NOTES:w=500;h=330;break;
         case APP_CALC:w=270;h=320;break;
         case APP_ABOUT:w=430;h=310;break;
@@ -565,7 +615,11 @@ static void cmd_exec(const char*cmd){
         else if(str_eq(appname,"about"))app=APP_ABOUT;
         else if(str_eq(appname,"files")||str_eq(appname,"explorer"))app=APP_FILES;
         else if(str_eq(appname,"terminal")||str_eq(appname,"cmd"))app=APP_TERMINAL;
-        if(app>=0){open_app(app); term_new_line("Membuka aplikasi...");}
+        if(app>=0){
+            if(phone_mode){phone_app=app;phone_view=PV_APP;}
+            else open_app(app);
+            term_new_line("Membuka aplikasi...");
+        }
         else term_new_line("Aplikasi tidak ditemukan. Ketik help.");
     }else if(str_eq(tok,"wallpaper")){
         const char*rest=cmd+9; while(*rest==' ')rest++;
@@ -587,6 +641,7 @@ static void cmd_exec(const char*cmd){
     }else if(str_eq(tok,"lock")){
         locked=true; pw_attempt_len=0; pw_attempt[0]=0; lock_failed=false;
     }else if(str_eq(tok,"exit")){
+        if(phone_mode){phone_view=PV_HOME;phone_app=-1;}
         for(int i=0;i<8;i++)if(wins[i].open&&wins[i].app==APP_TERMINAL)close_win(i);
     }else{
         term_new_line("Perintah tidak dikenali. Ketik help.");
@@ -631,21 +686,22 @@ static void content_settings(Win*w,int ix,int iy,int iw,int ih){
     text(ix,iy,"Settings",c_text());
     int row_h=24*ts+14;
     int bw=130*ts,bh=20*ts+10;
-    struct Row{const char*label; const char*btn; int setting;} rows[6]={
+    struct Row{const char*label; const char*btn; int setting;} rows[7]={
         {"Wallpaper theme",themes[theme_idx].name,0},
         {"Dark mode",dark_mode?"ON":"OFF",1},
         {"Animations",anim_on?"ON":"OFF",2},
         {"Desktop icons",show_icons?"ON":"OFF",3},
         {"Password lock screen","Ganti",4},
         {"Lock screen","Lock",5},
+        {"Phone mode",phone_mode?"ON":"OFF",6},
     };
-    for(int i=0;i<6;i++){
+    for(int i=0;i<7;i++){
         int ry=iy+text_h()+16*ts+i*row_h;
         text(ix,ry+(bh-text_h())/2,rows[i].label,c_muted());
         draw_button(ix+iw-bw,ry,bw,bh,rows[i].btn,false,A_SETTING,rows[i].setting,-1,L_WINDOW);
     }
     char res[32]; fmt_res(res);
-    int fy=iy+text_h()+16*ts+6*row_h+14*ts;
+    int fy=iy+text_h()+16*ts+7*row_h+14*ts;
     if(pw_edit){
         char dots[40]="*"; int di=0; while(di<pw_input_len&&di<32){dots[di]='*';di++;} dots[di]=0;
         char pl[96]="Password baru: "; append_str(pl,dots);
@@ -704,6 +760,8 @@ static void content_files(Win*w,int ix,int iy,int iw,int ih){
     int list_w=iw;
     int max_rows=(ih-(bh+14*ts))*3/5/row_h;
     if(max_rows<1)max_rows=1;
+    {int cnt=0; for(int i=0;i<vfs_count;i++)if(parent_is(vfs[i].path,expl_dir))cnt++;
+     if(cnt>0&&cnt<max_rows)max_rows=cnt;}
     int shown=0;
     for(int i=0;i<vfs_count&&shown<max_rows;i++){
         if(!parent_is(vfs[i].path,expl_dir))continue;
@@ -931,6 +989,403 @@ static void draw_cursor(int x,int y){
     }
 }
 
+/* ---------------- Phone UI (PixelOS-style shell) ---------------- */
+static int phone_ts=1;
+static void phone_rect(int*px,int*py,int*pw,int*ph){
+    if(fb_height>fb_width){int m=8;*px=m;*py=m;*pw=(int)fb_width-2*m;*ph=(int)fb_height-2*m;}
+    else{int h=(int)fb_height-24; if(h<200)h=(int)fb_height; int w=h*9/19; *py=((int)fb_height-h)/2; *px=((int)fb_width-w)/2; *pw=w; *ph=h;}
+}
+static void phone_screen_rect(int*px,int*py,int*pw,int*ph){
+    int bx,by,bw,bh; phone_rect(&bx,&by,&bw,&bh);
+    int inset=(bw<500)?4:8;
+    *px=bx+inset; *py=by+inset; *pw=bw-2*inset; *ph=bh-2*inset;
+}
+static int phone_status_h(void){return 18*phone_ts+12;}
+static int phone_nav_h(void){return 20*phone_ts+14;}
+static int ptext_w2(const char*s){return (int)strlen(s)*8*phone_ts;}
+static void ptext2(int x,int y,const char*s,uint32_t c){
+    if(phone_ts==2){int cx=x;while(*s){draw_char_aa(cx,y,*s,c);cx+=16;s++;}}
+    else draw_string_px(x,y,s,c,1);
+}
+static void ptext_center(int x,int y,int w,const char*s,uint32_t c){ptext2(x+(w-ptext_w2(s))/2,y,s,c);}
+static void ptext_n(int x,int y,const char*s,int maxchars,uint32_t c){
+    for(int i=0;i<maxchars&&s[i];i++){char ch[2]={s[i],0};ptext2(x+i*8*phone_ts,y,ch,c);}
+}
+static int isqrt_int(int v){int r=0;while((r+1)*(r+1)<=v)r++;return r;}
+static void phone_icon(int x,int y,int sz,int app,const char*label,int label_h){
+    fill_rrect(x,y,sz,sz,sz*28/100,app_defs[app].color);
+    int gs=(sz>=105)?3:2;
+    draw_char_px(x+(sz-8*gs)/2,y+(sz-16*gs)/2,app_defs[app].glyph,0xFFFFFFFF,gs);
+    if(label){
+        int lw=(int)strlen(label)*8;
+        draw_string_px(x+(sz-lw)/2,y+sz+4,label,dark_mode?0xFFEAF0FF:0xFFFFFFFF,1);
+    }
+    add_click(x,y,sz,sz+label_h,A_PHONE_OPEN,app,-1,L_WINDOW);
+}
+static void draw_phone_status(int sx,int sy,int sw){
+    int sbh=phone_status_h();
+    int cy=sy+sbh/2;
+    char hm[6]; fmt_hm(hm);
+    ptext2(sx+14*phone_ts,sy+(sbh-16*phone_ts)/2,hm,0xFFFFFFFF);
+    int right=sx+sw-12*phone_ts;
+    /* battery */
+    int bw2=20*phone_ts+8, bh2=10*phone_ts+3;
+    int bx=right-bw2, by=cy-bh2/2;
+    draw_rect_outline(bx,by,bw2,bh2,0xFFFFFFFF);
+    fill_rect(bx+bw2+1,cy-2*phone_ts,2*phone_ts+1,4*phone_ts,0xFFFFFFFF);
+    int fillw=(bw2-4)*bat_pct/100; if(fillw<2)fillw=2;
+    fill_rect(bx+2,by+2,fillw,bh2-4,bat_pct>20?0xFF2BD98A:0xFFFF5F57);
+    char pct[8]; fmt_i64(pct,bat_pct); append_str(pct,"%");
+    ptext2(bx-ptext_w2(pct)-6*phone_ts,sy+(sbh-16*phone_ts)/2,pct,0xFFFFFFFF);
+    /* wifi arcs */
+    int wx=bx-ptext_w2(pct)-6*phone_ts-16*phone_ts-6*phone_ts;
+    int wy=cy+3*phone_ts;
+    for(int r=7*phone_ts+2;r>=2;r-=5*phone_ts+1){
+        for(int yy=-r;yy<=0;yy++)for(int xx=-r;xx<=r;xx++){
+            int d2=xx*xx+yy*yy;
+            if(d2>(r-1)*(r-1)&&d2<=r*r)put_pixel(wx+xx,wy+yy,0xFFFFFFFF);
+        }
+    }
+    fill_circle(wx,wy,phone_ts+1,0xFFFFFFFF);
+    /* signal bars */
+    int gx=wx-18*phone_ts-8*phone_ts;
+    for(int i=0;i<4;i++){
+        int bh3=(4+i*3)*phone_ts;
+        fill_rect(gx+i*(3*phone_ts+2),cy+5*phone_ts-bh3,2*phone_ts+1,bh3,0xFFFFFFFF);
+    }
+}
+static void draw_phone_nav(int sx,int sy,int sw,int sh){
+    int nh=phone_nav_h();
+    int y=sy+sh-nh;
+    fill_rect_alpha(sx,y,sw,nh,0xFF0D1628,205);
+    int cy=y+nh/2;
+    int a=7*phone_ts+2;
+    /* back triangle */
+    int cx1=sx+sw/6;
+    for(int dy=-a;dy<=a;dy++){
+        int xs=cx1-a+(dy<0?-dy:dy);
+        fill_rect(xs,cy+dy,cx1+a-xs+1,1,0xFFFFFFFF);
+    }
+    add_click(sx,y,sw/3,nh,A_PHONE_BACK,0,-1,L_TASKBAR);
+    /* home circle */
+    int cx2=sx+sw/2;
+    for(int yy=-a;yy<=a;yy++)for(int xx=-a;xx<=a;xx++){
+        int d2=xx*xx+yy*yy;
+        if(d2>(a-1)*(a-1)&&d2<=a*a)put_pixel(cx2+xx,cy+yy,0xFFFFFFFF);
+    }
+    add_click(sx+sw/3,y,sw/3,nh,A_PHONE_HOME,0,-1,L_TASKBAR);
+    /* recents square */
+    int cx3=sx+sw*5/6;
+    draw_rect_outline(cx3-a,cy-a,2*a+1,2*a+1,0xFFFFFFFF);
+    add_click(sx+sw*2/3,y,sw-sx-sw*2/3,nh,A_PHONE_RECENTS,0,-1,L_TASKBAR);
+}
+static void phone_search_pill(int x,int y,int w,int h){
+    fill_rrect(x,y,w,h,h/2,dark_mode?0xFF25304A:0xFFFFFFFF);
+    int cy=y+h/2, cx=x+18*phone_ts+6;
+    int r=6*phone_ts+2;
+    for(int yy=-r;yy<=r;yy++)for(int xx=-r;xx<=r;xx++){
+        int d2=xx*xx+yy*yy;
+        if(d2>(r-2)*(r-2)&&d2<=r*r)put_pixel(cx+xx,cy+yy,c_muted());
+    }
+    for(int i=0;i<r+4;i++)put_pixel(cx+r/2+i/2,cy+r/2+i/2,c_muted());
+    ptext2(cx+16*phone_ts,y+(h-16*phone_ts)/2,"Telusuri",c_muted());
+    fill_circle(x+w-18*phone_ts-8,cy,7*phone_ts+2,0xFF2F6FED);
+    draw_string_px(x+w-18*phone_ts-12,cy-8,"o",0xFFFFFFFF,1);
+    add_click(x,y,w,h,A_PHONE_SEARCH,0,-1,L_WINDOW);
+}
+static void draw_phone_home(int sx,int sy,int sw,int sh){
+    int sbh=phone_status_h(), nh=phone_nav_h();
+    int y0=sy+sbh, y1=sy+sh-nh;
+    int pt=phone_ts;
+    /* clock widget */
+    char hm[6]; fmt_hm(hm);
+    int big=sw/120; if(big<3)big=3; if(big>8)big=8;
+    int wx=sx+16*pt, wy=y0+18*pt, ww=sw-32*pt;
+    int wh=14*pt+16*big+(16*pt+10*pt)+12*pt;
+    fill_rrect(wx,wy,ww,wh,16*pt,dark_mode?0xFF1B2536:0xFFEAF2FF);
+    draw_string_px(wx+18*pt,wy+12*pt,hm,dark_mode?0xFFFFFFFF:0xFF162033,big);
+    char date[48]; fmt_date(date);
+    ptext2(wx+18*pt,wy+12*pt+16*big+8*pt,date,c_muted());
+    fill_circle(wx+ww-28*pt-10,wy+22*pt+6,11*pt+4,0xFFFFB020);
+    ptext2(wx+ww-64*pt,wy+34*pt+12,"27C",dark_mode?0xFFFFFFFF:0xFF162033);
+    /* search */
+    int sy2=wy+wh+16*pt, sh2=24*pt+12;
+    phone_search_pill(sx+16*pt,sy2,sw-32*pt,sh2);
+    /* app grid */
+    static const int grid_apps[6]={APP_FILES,APP_TERMINAL,APP_NOTES,APP_CALC,APP_SETTINGS,APP_ABOUT};
+    static const char*grid_labels[6]={"Files","Terminal","Notes","Calc","Settings","About"};
+    int marginx=18*pt, gap=10*pt+4;
+    int cellw=(sw-2*marginx-3*gap)/4;
+    int iconh=cellw*82/100;
+    int gy=sy2+sh2+22*pt;
+    for(int i=0;i<6;i++){
+        int col=i%4,row=i/4;
+        int cx=sx+marginx+col*(cellw+gap);
+        int cyy=gy+row*(iconh+16+14*pt);
+        /* phone_icon draws a square; shrink visually via square cell then label */
+        phone_icon(cx,cyy,cellw,grid_apps[i],grid_labels[i],20);
+        (void)iconh;
+    }
+    int gy2=gy+2*(cellw+20+14*pt);
+    /* page dots */
+    int dcx=sx+sw/2;
+    fill_circle(dcx-14*pt,gy2+6*pt,3*pt+1,0xFFFFFFFF);
+    for(int yy=-3*pt-1;yy<=3*pt+1;yy++)for(int xx=-3*pt-1;xx<=3*pt+1;xx++){
+        int d2=xx*xx+yy*yy; int rr=3*pt+1;
+        if(d2>(rr-2)*(rr-2)&&d2<=rr*rr)put_pixel(dcx+14*pt+xx,gy2+6*pt+yy,0xFFFFFFFF);
+    }
+    /* drawer button */
+    int dw2=110*pt+50, dh2=22*pt+10;
+    int dwy=gy2+18*pt;
+    if(dwy+dh2<y1-70*pt){
+        fill_rrect(dcx-dw2/2,dwy,dw2,dh2,dh2/2,dark_mode?0xFF25304A:0xFFFFFFFF);
+        for(int r2=0;r2<3;r2++)for(int c2=0;c2<3;c2++)
+            fill_circle(dcx-dw2/2+16*pt+c2*(5*pt+2),dwy+8*pt+r2*(5*pt+2),2*pt+1,c_muted());
+        ptext2(dcx-dw2/2+32*pt,dwy+(dh2-16*pt)/2,"Semua aplikasi",dark_mode?0xFFFFFFFF:0xFF162033);
+        add_click(dcx-dw2/2,dwy,dw2,dh2,A_PHONE_DRAWER,0,-1,L_WINDOW);
+    }
+    /* dock */
+    int dockh=44*pt+38, docky=y1-dockh-10*pt;
+    fill_rrect(sx+14*pt,docky,sw-28*pt,dockh,20*pt,dark_mode?0xFF1B2536:0xFFEAF2FF);
+    static const int dock_apps[4]={APP_FILES,APP_TERMINAL,APP_NOTES,APP_SETTINGS};
+    int dsz=36*pt+16;
+    int totalw=4*dsz+3*(16*pt+6);
+    int dx0=sx+(sw-totalw)/2;
+    for(int i=0;i<4;i++)phone_icon(dx0+i*(dsz+16*pt+6),docky+(dockh-dsz)/2,dsz,dock_apps[i],NULL,0);
+}
+static void draw_phone_drawer(int sx,int sy,int sw,int sh){
+    int sbh=phone_status_h(), nh=phone_nav_h();
+    int y0=sy+sbh, y1=sy+sh-nh;
+    fill_rect(sx,y0,sw,y1-y0,c_win_bg());
+    int pt=phone_ts;
+    ptext2(sx+16*pt,y0+12*pt,"Semua aplikasi",c_text());
+    phone_search_pill(sx+16*pt,y0+16*pt+22*pt,sw-32*pt,24*pt+12);
+    static const char*labels[APP_COUNT]={"Welcome","Settings","Notes","Calc","About","Files","Terminal"};
+    int marginx=18*pt, gap=10*pt+4;
+    int cellw=(sw-2*marginx-3*gap)/4;
+    int gy=y0+16*pt+22*pt+24*pt+12+22*pt;
+    for(int i=0;i<APP_COUNT;i++){
+        int col=i%4,row=i/4;
+        phone_icon(sx+marginx+col*(cellw+gap),gy+row*(cellw+20+14*pt),cellw,i,labels[i],20);
+    }
+}
+static void draw_phone_recents(int sx,int sy,int sw,int sh){
+    int sbh=phone_status_h(), nh=phone_nav_h();
+    int y0=sy+sbh, y1=sy+sh-nh;
+    fill_rect(sx,y0,sw,y1-y0,c_win_bg());
+    int pt=phone_ts;
+    ptext2(sx+16*pt,y0+12*pt,"Terakhir dibuka",c_text());
+    if(phone_app>=0){
+        int cy=y0+16*pt+text_h()+18*pt;
+        int cw=sw-32*pt, ch=44*pt+30;
+        fill_rrect(sx+16*pt,cy,cw,ch,16*pt,c_panel());
+        phone_icon(sx+28*pt,cy+(ch-(36*pt+16))/2,36*pt+16,phone_app,NULL,0);
+        ptext2(sx+28*pt+52*pt+12,cy+(ch-16*pt)/2,app_defs[phone_app].name,c_text());
+        add_click(sx+16*pt,cy,cw,ch,A_PHONE_OPEN,phone_app,-1,L_WINDOW);
+    }else{
+        ptext2(sx+16*pt,y0+16*pt+text_h()+18*pt,"Belum ada aplikasi. Buka dari Home.",c_muted());
+    }
+    (void)y1;
+}
+static void content_phone_welcome(int ix,int iy,int iw,int ih){
+    int pt=phone_ts;
+    draw_string_px(ix,iy,"Halo!",c_text(),pt==2?2:2);
+    int y=iy+32*pt+10*pt;
+    ptext2(ix,y,"Selamat datang di Meluis OS.",c_muted()); y+=16*pt+8*pt;
+    ptext2(ix,y,"Ketuk aplikasi untuk membukanya.",c_muted()); y+=16*pt+8*pt;
+    ptext2(ix,y,"Tombol bawah: kembali / home / recent.",c_muted()); y+=16*pt+16*pt;
+    int bh=24*pt+12;
+    const int apps[3]={APP_TERMINAL,APP_FILES,APP_SETTINGS};
+    const char*labels[3]={"Terminal","Files","Settings"};
+    for(int i=0;i<3;i++){
+        draw_button(ix,y,iw,bh,labels[i],i==0,A_PHONE_OPEN,apps[i],-1,L_WINDOW);
+        y+=bh+12*pt;
+    }
+    (void)ih;
+}
+static void content_phone_settings(int ix,int iy,int iw,int ih){
+    int pt=phone_ts;
+    struct PRow{const char*label; int setting;} rows[6]={
+        {"Wallpaper",0},{"Mode gelap",1},{"Animasi",2},
+        {"Password",4},{"Kunci layar",5},{"Tampilan",6},
+    };
+    const char*vals[6];
+    vals[0]=themes[theme_idx].name;
+    vals[1]=dark_mode?"ON":"OFF";
+    vals[2]=anim_on?"ON":"OFF";
+    vals[3]="Atur";
+    vals[4]="";
+    long long dummy=0; (void)dummy;
+    vals[5]="HP";
+    int row_h=30*pt+16;
+    for(int i=0;i<6;i++){
+        int ry=iy+i*(row_h+10*pt);
+        fill_rrect(ix,ry,iw,row_h,14*pt,c_panel());
+        ptext2(ix+16*pt,ry+(row_h-16*pt)/2,rows[i].label,c_text());
+        int vw=ptext_w2(vals[i]);
+        ptext2(ix+iw-24*pt-vw,ry+(row_h-16*pt)/2,vals[i],0xFF2F6FED);
+        if(i<=2)add_click(ix,ry,iw,row_h,A_SETTING,rows[i].setting,-1,L_WINDOW);
+        else if(i==3)add_click(ix,ry,iw,row_h,A_SETTING,4,-1,L_WINDOW);
+        else if(i==4)add_click(ix,ry,iw,row_h,A_LOCK,0,-1,L_WINDOW);
+        else add_click(ix,ry,iw,row_h,A_SETTING,6,-1,L_WINDOW);
+    }
+    int fy=iy+6*(row_h+10*pt)+16*pt;
+    if(pw_edit){
+        char dots[40]=""; int di=0; while(di<pw_input_len&&di<32){dots[di]='*';di++;} dots[di]=0;
+        char pl[96]="Password baru: "; append_str(pl,dots);
+        ptext2(ix,fy,pl,c_text());
+        ptext2(ix,fy+16*pt+8*pt,"Enter = simpan password",c_muted());
+    }
+    (void)ih;
+}
+static void content_phone_terminal(int ix,int iy,int iw,int ih){
+    fill_rrect(ix,iy,iw,ih,10*phone_ts,0xFF10233F);
+    draw_rect_outline(ix,iy,iw,ih,c_border());
+    int pt=phone_ts;
+    int lh=16*pt+4*pt;
+    int visible=(ih-16*pt)/lh;
+    int start=term_count-visible; if(start<0)start=0;
+    int maxchars=iw/(8*pt);
+    for(int i=start;i<term_count;i++){
+        int yy=iy+8*pt+(i-start)*lh;
+        if(yy+16*pt>iy+ih-4*pt)break;
+        ptext_n(ix+10*pt,yy,term_lines[i],maxchars,0xFFCFFFE0);
+    }
+}
+static void content_phone_about(int ix,int iy,int iw,int ih){
+    int pt=phone_ts;
+    int r=26*pt+10;
+    fill_circle(ix+r,iy+r,r,0xFF2F6FED);
+    draw_string_px(ix+r-8,iy+r-16,"M",0xFFFFFFFF,2);
+    int y=iy+2*r+22*pt;
+    ptext2(ix,y,"Meluis OS 17",c_text()); y+=16*pt+10*pt;
+    ptext2(ix,y,"Tampilan: Phone (PixelOS-style)",c_muted()); y+=16*pt+10*pt;
+    char res[32]; fmt_res(res);
+    char l1[48]="Layar: "; append_str(l1,res);
+    ptext2(ix,y,l1,c_muted()); y+=16*pt+10*pt;
+    char hm[6]; fmt_hm(hm);
+    char l2[32]="Jam: "; append_str(l2,hm);
+    ptext2(ix,y,l2,c_muted()); y+=16*pt+10*pt;
+    char l3[32]="Baterai: "; char bp[8]; fmt_i64(bp,bat_pct); append_str(l3,bp); append_str(l3,"%");
+    ptext2(ix,y,l3,c_muted());
+    (void)iw;(void)ih;
+}
+static void draw_phone_app(int sx,int sy,int sw,int sh){
+    int sbh=phone_status_h(), nh=phone_nav_h();
+    int pt=phone_ts;
+    int top=sy+sbh, bottom=sy+sh-nh;
+    fill_rect(sx,top,sw,bottom-top,c_win_bg());
+    int abh=24*pt+14;
+    /* app bar */
+    int bcx=sx+16*pt+10*pt;
+    fill_circle(bcx,top+abh/2,11*pt+3,c_panel());
+    draw_string_px(bcx-4*pt,top+abh/2-8*pt,"<",c_text(),pt);
+    add_click(sx+4*pt,top,44*pt+12,abh,A_PHONE_BACK,0,-1,L_WINDOW);
+    ptext2(bcx+22*pt,top+(abh-16*pt)/2,app_defs[phone_app].name,c_text());
+    int lcx=sx+sw-16*pt-10*pt;
+    fill_circle(lcx,top+abh/2,11*pt+3,c_panel());
+    draw_string_px(lcx-4*pt,top+abh/2-8*pt,"L",c_text(),pt);
+    add_click(sx+sw-44*pt-12,top,44*pt+12,abh,A_LOCK,0,-1,L_WINDOW);
+    fill_rect(sx,top+abh,sw,1,c_border());
+    int ix=sx+12*pt, iy=top+abh+12*pt, iw=sw-24*pt, ih=bottom-iy-12*pt;
+    if(iw<40||ih<40)return;
+    switch(phone_app){
+        case APP_WELCOME:content_phone_welcome(ix,iy,iw,ih);break;
+        case APP_SETTINGS:content_phone_settings(ix,iy,iw,ih);break;
+        case APP_NOTES:content_notes(&wins[0],ix,iy,iw,ih);break;
+        case APP_CALC:content_calc(&wins[0],ix,iy,iw,ih);break;
+        case APP_ABOUT:content_phone_about(ix,iy,iw,ih);break;
+        case APP_FILES:content_files(&wins[0],ix,iy,iw,ih);break;
+        case APP_TERMINAL:content_phone_terminal(ix,iy,iw,ih);break;
+        default:break;
+    }
+}
+static void draw_phone_lock_screen(int sx,int sy,int sw,int sh){
+    int pt=phone_ts;
+    fill_rect_alpha(sx,sy,sw,sh,0x000000,150);
+    int cx=sx+sw/2;
+    int r=26*pt+10;
+    int cy=sy+sh/4;
+    fill_circle(cx,cy,r,0xFF2F6FED);
+    draw_string_px(cx-8,cy-16,"M",0xFFFFFFFF,2);
+    char hm[6]; fmt_hm(hm);
+    int big=sw/90; if(big<3)big=3; if(big>8)big=8;
+    int ty=cy+r+22*pt;
+    draw_string_px(cx-(int)strlen(hm)*8*big/2,ty,hm,0xFFFFFFFF,big);
+    char date[48]; fmt_date(date);
+    ptext_center(sx,ty+16*big+10*pt,sw,date,0xFFEAF0FF);
+    int by=ty+16*big+10*pt+16*pt+24*pt;
+    int bw2=sw-56*pt; if(bw2>240*pt+40)bw2=240*pt+40;
+    int bh=26*pt+12;
+    int bx=cx-bw2/2;
+    fill_rrect(bx,by,bw2,bh,12*pt,0xFF101A2E);
+    draw_rect_outline(bx,by,bw2,bh,lock_failed?0xFFE05A5A:0xFF5A7AB0);
+    if(pw_attempt_len==0){
+        ptext2(bx+14*pt,by+(bh-16*pt)/2,"Password",0xFF8A9AB5);
+    }else{
+        int dx=bx+14*pt;
+        for(int i=0;i<pw_attempt_len;i++){draw_char_px(dx,by+(bh-16*pt)/2,'*',0xFFFFFFFF,pt);dx+=8*pt;}
+    }
+    if(lock_failed)ptext_center(sx,by+bh+12*pt,sw,"Password salah, coba lagi",0xFFFF8A8A);
+    ptext_center(sx,by+bh+12*pt+22*pt,sw,"Enter untuk membuka - default: 1234",0xFFB9CCE8);
+}
+static void draw_phone_shell(void){
+    int px,py,pw,ph;
+    phone_rect(&px,&py,&pw,&ph);
+    phone_ts=(pw>=600)?2:1;
+    int pt=phone_ts;
+    if(py>2)fill_rect_alpha(0,0,(int)fb_width,(int)fb_height,0x000000,80);
+    /* side buttons */
+    if(px>10){
+        fill_rect(px-4,py+ph/5,4,ph/9,0xFF22262E);
+        fill_rect(px+pw,py+ph/6,4,ph/12,0xFF22262E);
+    }
+    int radius=18*pt+10;
+    fill_rrect(px,py,pw,ph,radius,0xFF111318);
+    int sx,sy,sw,sh;
+    phone_screen_rect(&sx,&sy,&sw,&sh);
+    /* screen wallpaper gradient */
+    const Theme*th=&themes[theme_idx];
+    for(int y=sy;y<sy+sh;y++){
+        int t=(y-sy)*255/(sh?sh:1);
+        uint32_t r=(((th->bottom>>16)&255)-((th->top>>16)&255))*t/255+((th->top>>16)&255);
+        uint32_t g=(((th->bottom>>8)&255)-((th->top>>8)&255))*t/255+((th->top>>8)&255);
+        uint32_t b=(((th->bottom)&255)-((th->top)&255))*t/255+((th->top)&255);
+        fill_rect(sx,y,sw,1,0xFF000000u|(r<<16)|(g<<8)|b);
+    }
+    fill_circle_alpha(sx+sw*4/5,sy+sh/5,pw/3,th->blob1,42);
+    fill_circle_alpha(sx+sw/5,sy+sh*4/5,pw/3,th->blob2,36);
+    /* rounded screen corners: mask outside circle with bezel color */
+    int R=14*pt+8;
+    const int cen[4][2]={{sx+R,sy+R},{sx+sw-R-1,sy+R},{sx+R,sy+sh-R-1},{sx+sw-R-1,sy+sh-R-1}};
+    const int cor[4][2]={{sx,sy},{sx+sw-R,sy},{sx,sy+sh-R},{sx+sw-R,sy+sh-R}};
+    for(int i=0;i<4;i++)
+        for(int yy=cor[i][1];yy<cor[i][1]+R;yy++)
+            for(int xx=cor[i][0];xx<cor[i][0]+R;xx++){
+                int dx=xx-cen[i][0],dy=yy-cen[i][1];
+                if(dx*dx+dy*dy>R*R)put_pixel(xx,yy,0xFF111318);
+            }
+    /* punch-hole camera */
+    fill_circle(sx+sw/2,sy+9*pt+5,4*pt+2,0xFF000000);
+    fill_circle(sx+sw/2-1,sy+9*pt+4,pt+1,0xFF2F6FED);
+    /* content clipped to screen */
+    clip_on=true; clip_x0=sx; clip_y0=sy; clip_x1=sx+sw; clip_y1=sy+sh;
+    if(locked){
+        draw_phone_lock_screen(sx,sy,sw,sh);
+    }else if(phone_view==PV_HOME){
+        draw_phone_home(sx,sy,sw,sh);
+    }else if(phone_view==PV_DRAWER){
+        draw_phone_drawer(sx,sy,sw,sh);
+    }else if(phone_view==PV_RECENTS){
+        draw_phone_recents(sx,sy,sw,sh);
+    }else if(phone_view==PV_APP&&phone_app>=0){
+        draw_phone_app(sx,sy,sw,sh);
+    }
+    draw_phone_status(sx,sy,sw);
+    if(!locked)draw_phone_nav(sx,sy,sw,sh);
+    clip_on=false;
+}
+
 /* lock screen */
 static void draw_lock(void){
     fill_rect_alpha(0,0,(int)fb_width,(int)fb_height,0x000000,150);
@@ -986,8 +1441,14 @@ static void render_frame(void){
         scr=fb_ptr; scr_pitch=fb_pitch_pixels;
         draw_wallpaper();
     }
-    if(locked){
+    if(locked&&!phone_mode){
         draw_lock();
+        draw_cursor(mouse_x,mouse_y);
+        present();
+        return;
+    }
+    if(phone_mode){
+        draw_phone_shell();
         draw_cursor(mouse_x,mouse_y);
         present();
         return;
@@ -1009,12 +1470,13 @@ static void handle_settings(int idx){
         case 3:show_icons=!show_icons; break;
         case 4:pw_edit=true; pw_input_len=0; pw_input[0]=0; break;
         case 5:locked=true; pw_attempt_len=0; pw_attempt[0]=0; lock_failed=false; break;
+        case 6:phone_mode=!phone_mode; if(phone_mode){phone_view=PV_HOME;phone_app=-1;} break;
     }
     ui_dirty=true;
 }
 static void handle_click(int x,int y){
     if(locked)return;
-    int top=top_win_at(x,y);
+    int top=phone_mode?-1:top_win_at(x,y);
     for(int i=click_count-1;i>=0;i--){
         Click*c=&clicks[i];
         if(!hit_click(c,x,y))continue;
@@ -1052,11 +1514,18 @@ static void handle_click(int x,int y){
                     while(e->content[i]&&i<(int)sizeof(notes_buf)-1){notes_buf[i]=e->content[i];i++;}
                     notes_buf[i]=0; notes_len=i;
                     str_copy(notes_path,e->path);
-                    open_app(APP_NOTES);
+                    if(phone_mode){phone_app=APP_NOTES;phone_view=PV_APP;}
+                    else open_app(APP_NOTES);
                 }
                 break;
             }
             case A_NOTES_SAVE:if(c->win>=0)focus_win(c->win); notes_save(); break;
+            case A_PHONE_OPEN:phone_app=c->param; phone_view=PV_APP; start_open=false; break;
+            case A_PHONE_BACK:if(phone_view!=PV_HOME)phone_view=PV_HOME; break;
+            case A_PHONE_HOME:phone_view=PV_HOME; break;
+            case A_PHONE_DRAWER:phone_view=PV_DRAWER; break;
+            case A_PHONE_RECENTS:phone_view=PV_RECENTS; break;
+            case A_PHONE_SEARCH:phone_app=APP_TERMINAL; phone_view=PV_APP; break;
             default:break;
         }
         ui_dirty=true; return;
@@ -1089,7 +1558,7 @@ static void process_key(char ch){
         ui_dirty=true;
         return;
     }
-    if(focused>=0&&wins[focused].open&&wins[focused].app==APP_SETTINGS&&pw_edit){
+    if(pw_edit&&((focused>=0&&wins[focused].open&&wins[focused].app==APP_SETTINGS)||(phone_mode&&phone_view==PV_APP&&phone_app==APP_SETTINGS))){
         if(ch=='\n'){
             if(pw_input_len>0)str_copy(password_buf,pw_input);
             pw_edit=false;
@@ -1103,8 +1572,15 @@ static void process_key(char ch){
         ui_dirty=true;
         return;
     }
-    if(focused<0||!wins[focused].open||wins[focused].min)return;
-    switch(wins[focused].app){
+    int key_app;
+    if(phone_mode){
+        key_app=(phone_view==PV_APP)?phone_app:-1;
+        if(key_app<0)return;
+    }else{
+        if(focused<0||!wins[focused].open||wins[focused].min)return;
+        key_app=wins[focused].app;
+    }
+    switch(key_app){
         case APP_TERMINAL:term_add_char(ch);break;
         case APP_NOTES:notes_add_char(ch);break;
         case APP_CALC:
@@ -1262,7 +1738,7 @@ void kernel_main(void){
     if(use_backbuf){scr=backbuf;scr_pitch=fb_width;}
     else{scr=fb_ptr;scr_pitch=fb_pitch_pixels;}
 
-    term_init(); notes_init(); vfs_init();
+    term_init(); notes_init(); vfs_init(); read_rtc();
     render_wallpaper_cache();
     open_app(APP_WELCOME);
     mouse_x=(int)fb_width/2; mouse_y=(int)fb_height/2;
@@ -1295,8 +1771,12 @@ void kernel_main(void){
             last_tick=timer_ticks;
             if(animate_step())need=true;
             uint32_t sec=timer_ticks/100;
-            if(sec!=last_sec){last_sec=sec;need=true;}
-            if(focused>=0&&wins[focused].app==APP_NOTES&&(timer_ticks%50)==0)need=true;
+            if(sec!=last_sec){
+                last_sec=sec; need=true;
+                read_rtc();
+                if(sec%60==0&&bat_pct>5)bat_pct--;
+            }
+            if(((focused>=0&&wins[focused].app==APP_NOTES)||(phone_mode&&phone_view==PV_APP&&phone_app==APP_NOTES))&&(timer_ticks%50)==0)need=true;
         }
         if(need){render_frame(); ui_dirty=false;}
     }
