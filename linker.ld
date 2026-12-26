@@ -13,14 +13,6 @@ SECTIONS
 {
     . = 0xffffffff80000000;
 
-    .requests : {
-        KEEP(*(.requests_start_marker))
-        KEEP(*(.requests))
-        KEEP(*(.requests_end_marker))
-    } :rodata
-
-    . = ALIGN(CONSTANT(MAXPAGESIZE));
-
     .text : {
         *(.text .text.*)
     } :text
@@ -29,6 +21,9 @@ SECTIONS
 
     .rodata : {
         *(.rodata .rodata.*)
+        KEEP(*(.requests_start_marker))
+        KEEP(*(.requests))
+        KEEP(*(.requests_end_marker))
     } :rodata
 
     . = ALIGN(CONSTANT(MAXPAGESIZE));
